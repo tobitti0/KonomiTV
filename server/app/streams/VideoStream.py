@@ -32,6 +32,7 @@ from app.streams.VideoSegmentPlanner import VideoSegmentPlanner
 from app.utils import SetTimeout
 from app.utils.MP4KeyFrameParser import MP4KeyFrameParser
 from app.utils.TSKeyFrameSeeker import TSKeyFrameSeeker, TSStreamInfo
+from app.utils.TSSecondaryAudioExtractor import TSSecondaryAudioExtractor
 
 
 @dataclass
@@ -116,27 +117,14 @@ class VideoStream:
         session_id: str,
         recorded_program: RecordedProgram,
         quality: QUALITY_TYPES,
-        encoding_options: StreamEncodingOptions | None = None,
-        is_new_session_allowed: bool = False,
+        encoding_options: StreamEncodingOptions,
     ) -> VideoStream:
 
         # まだ同じセッション ID のインスタンスがないときだけ、インスタンスを生成する
+        ## どの API も URL の品質文字列から録画番組・画質・追加オプションを受け取るため、プレイリスト以外の API からも作成できる
+        ## 通信断で SESSION_TIMEOUT を超えてセッションが破棄された後も、プレイヤーはプレイリストを取得し直さずに
+        ## 同じ session_id でセグメントや Keep-Alive を要求し続けるため、その要求からセッションを作り直して再生を継続させる
         if session_id not in cls.__instances:
-
-            # 録画視聴セッションは、プレイリスト API での初回作成時だけ新規作成を許可する
-            ## セグメント取得や Keep-Alive が未知の session_id を指定した場合に、初期化情報の欠けたセッションを作らない
-            if is_new_session_allowed is False or encoding_options is None:
-                # まだ VideoStream インスタンスが存在しないため、ここだけは要求された品質からログの接頭辞を組み立てる
-                ## 追加オプションが渡されている場合は、セッション不在のエラーログにも同じ品質文字列を出す
-                requested_encoding_options = encoding_options or StreamEncodingOptions()
-                logging.error(
-                    f'[Video: {recorded_program.id}/{session_id}/{quality}{requested_encoding_options.buildSuffix()}] '
-                    f'Session does not exist.'
-                )
-                raise HTTPException(
-                    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY,
-                    detail = 'Session does not exist',
-                )
 
             # 新しい録画視聴セッションのインスタンスを生成する
             instance = super().__new__(cls)
@@ -205,27 +193,26 @@ class VideoStream:
             # 録画番組 ID と画質が一致するか確認
             if instance.recorded_program.id != recorded_program.id or instance.quality != quality:
                 # 既存セッション側と要求側の品質を両方出し、session_id 再利用ミスをログから判別しやすくする
-                requested_encoding_options = encoding_options or StreamEncodingOptions()
                 logging.error(
                     f'{instance.log_prefix} Session exists but program_id or quality mismatch. '
                     f'[program_id: {recorded_program.id}, '
-                    f'quality: {quality}{requested_encoding_options.buildSuffix()}]'
+                    f'quality: {quality}{encoding_options.buildSuffix()}]'
                 )
                 raise HTTPException(
-                    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail = 'Session exists but program_id or quality mismatch',
                 )
 
-            # プレイリスト再取得時に同じ session_id で別の追加オプションが指定された場合は異常として扱う
+            # 同じ session_id で別の追加オプションが指定された場合は異常として扱う
             ## session_id は録画視聴セッションを識別する値なので、初回作成時と異なるオプションを後から混ぜるとエンコード状態が曖昧になる
-            if encoding_options is not None and instance.encoding_options != encoding_options:
+            if instance.encoding_options != encoding_options:
                 logging.error(
                     f'{instance.log_prefix} Session exists but encoding options mismatch. '
                     f'[is_hevc_10bit_enabled: {encoding_options.is_hevc_10bit_enabled}, '
                     f'is_24fps_mode_enabled: {encoding_options.is_24fps_mode_enabled}]'
                 )
                 raise HTTPException(
-                    status_code = status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    status_code = status.HTTP_422_UNPROCESSABLE_CONTENT,
                     detail = 'Session exists but encoding options mismatch',
                 )
 
@@ -238,8 +225,7 @@ class VideoStream:
         session_id: str,
         recorded_program: RecordedProgram,
         quality: QUALITY_TYPES,
-        encoding_options: StreamEncodingOptions | None = None,
-        is_new_session_allowed: bool = False,
+        encoding_options: StreamEncodingOptions,
     ) -> None:
         """
         録画視聴セッションのインスタンスを取得する
@@ -248,8 +234,7 @@ class VideoStream:
             session_id (str): セッション ID
             recorded_program (RecordedProgram): 録画番組の情報
             quality (QUALITY_TYPES): 映像の品質 (1080p-60fps ~ 240p)
-            encoding_options (StreamEncodingOptions | None): ベース画質に追加するエンコードオプション
-            is_new_session_allowed (bool): セッションが存在しない場合に新規作成を許可するかどうか
+            encoding_options (StreamEncodingOptions): ベース画質に追加するエンコードオプション
         """
 
         # インスタンス変数の型ヒントを定義
@@ -324,7 +309,7 @@ class VideoStream:
             return
 
         async with self._source_position_lock:
-            file_path = ResolveRecordedVideoSourcePath(self.recorded_program.id, recorded_video.file_path)
+            file_path = await ResolveRecordedVideoSourcePath(self.recorded_program.id, recorded_video.file_path)
 
             # segment_map キャッシュから再生を開始した場合、ソース位置は即時解決できても PID 情報が未取得のままになる
             ## 再生中のキーフレーム収集は入力 TS の PES を読むため、必要になった時点で一度だけ PAT/PMT を読む
@@ -417,22 +402,13 @@ class VideoStream:
             return (0, 0)
 
 
-    def getVirtualPlaylist(self, cache_key: str | None = None) -> str:
+    def _ensureSegmentsInitialized(self) -> None:
         """
-        仮想 HLS M3U8 プレイリストを取得する
-        返却時点では仮想 HLS M3U8 プレイリストに記載されているセグメントのデータは存在せず (「仮想」のゆえん)、随時エンコードされる
-
-        Args:
-            cache_key (str | None): キャッシュ制御用のキー (None の場合は新しいキーを生成する)
-
-        Returns:
-            str: 仮想 HLS M3U8 プレイリスト
+        HLS セグメントリスト (self._segments) がまだ空の場合、録画時間とフレームレートから仮想セグメントを作成する
+        getVirtualPlaylist() だけでなく getSegment() からも呼び出されることを想定している
+        ## /playlist を経由せずにセッションが (再) 作成された場合でも、self._segments が必ず初期化された状態になることを保証する
         """
 
-        # セッションのアクティブ状態を維持する
-        self.keepAlive()
-
-        # まだ HLS セグメントリストが空なら、録画時間とフレームレートから仮想セグメントを作成する
         if len(self._segments) == 0:
             segment_count = max(1, math.ceil(self.recorded_program.recorded_video.duration / self._segment_duration_seconds))
             for segment_sequence in range(segment_count):
@@ -454,6 +430,26 @@ class VideoStream:
                 f'(segment_duration: {self._segment_duration_seconds:.6f}s).'
             )
 
+
+    def getVirtualPlaylist(self, cache_key: str | None = None, audio: Literal['primary', 'secondary'] = 'primary') -> str:
+        """
+        仮想 HLS M3U8 プレイリストを取得する
+        返却時点では仮想 HLS M3U8 プレイリストに記載されているセグメントのデータは存在せず (「仮想」のゆえん)、随時エンコードされる
+
+        Args:
+            cache_key (str | None): キャッシュ制御用のキー (None の場合は新しいキーを生成する)
+            audio (Literal['primary', 'secondary']): 音声トラック
+
+        Returns:
+            str: 仮想 HLS M3U8 プレイリスト
+        """
+
+        # セッションのアクティブ状態を維持する
+        self.keepAlive()
+
+        # まだ HLS セグメントリストが空なら、録画時間とフレームレートから仮想セグメントを作成する
+        self._ensureSegmentsInitialized()
+
         # キャッシュキーが指定されていない場合は UUID の - で区切って一番左側のみを使う
         if cache_key is None:
             cache_key = uuid.uuid4().hex.split('-')[0]
@@ -473,7 +469,8 @@ class VideoStream:
             # セグメントの長さ (秒, 小数点以下6桁まで)
             virtual_playlist += f'#EXTINF:{segment.duration_seconds:.6f},\n'
             # キャッシュ避けのためにキャッシュキーを付与する
-            virtual_playlist += f'segment?session_id={self.session_id}&sequence={segment.sequence_index}&cache_key={cache_key}\n'
+            audio_query = '&audio=secondary' if audio == 'secondary' else ''
+            virtual_playlist += f'segment?session_id={self.session_id}&sequence={segment.sequence_index}&cache_key={cache_key}{audio_query}\n'
 
         virtual_playlist += '#EXT-X-ENDLIST\n'
         return virtual_playlist
@@ -511,7 +508,7 @@ class VideoStream:
                 return
 
             recorded_video = self.recorded_program.recorded_video
-            file_path = ResolveRecordedVideoSourcePath(self.recorded_program.id, recorded_video.file_path)
+            file_path = await ResolveRecordedVideoSourcePath(self.recorded_program.id, recorded_video.file_path)
 
             if recorded_video.container_format == 'MPEG-TS':
                 # segment_map は再生開始位置のキャッシュなので、見つかればファイル I/O なしで即座に使う
@@ -752,7 +749,7 @@ class VideoStream:
             logging.warning(f'{self.log_prefix} Failed to save segment map entries:', exc_info=ex)
 
 
-    async def getSegment(self, segment_sequence: int) -> bytes | None:
+    async def getSegment(self, segment_sequence: int, audio: Literal['primary', 'secondary'] = 'primary') -> bytes | None:
         """
         エンコードされた HLS セグメントを取得する
         呼び出された時点でエンコードされていない場合は既存のエンコードタスクを終了し、
@@ -760,13 +757,20 @@ class VideoStream:
 
         Args:
             segment_sequence (int): HLS セグメントのシーケンス番号 (self.segments のインデックスと一致する)
+            audio (Literal['primary', 'secondary']): 音声トラック
 
         Returns:
-            bytes | None: HLS セグメントとしてエンコードされた MPEG-TS ストリーム (シーケンス番号が不正な場合は None)
+            bytes | None: HLS セグメントとしてエンコードされた MPEG-TS ストリーム (シーケンス番号が不正、またはシークやセッション終了で取得が中断された場合は None)
+
+        Raises:
+            RuntimeError: エンコードが空データで終了した場合
         """
 
         # セッションのアクティブ状態を維持する
         self.keepAlive()
+
+        # /playlist を経由せずにセッションが (再) 作成された場合に備え、セグメントリストが未初期化なら初期化する
+        self._ensureSegmentsInitialized()
 
         # 終了処理と競合した要求は、破棄予定のセグメントやエンコーダーへ触れず終了する
         if self._is_destroyed is True:
@@ -780,11 +784,30 @@ class VideoStream:
         segment = self._segments[segment_sequence]
 
         # 当該セグメントのエンコードがまだ完了していない場合は、エンコードタスクを非同期で開始する
-        if segment.encode_status == 'Pending':
+        while segment.encode_status == 'Pending':
+            # 直前セグメントの待機中にセッションが終了した場合も、取得中断として終了する
+            if self._is_destroyed is True:
+                return None
+
+            # 主音声と副音声が隣り合うセグメントを要求した場合は、直前のエンコード完了を待って同じタスクを共有する
+            ## 待機中もシークやセッション終了を受け付けられるよう、エンコードタスクのロックを取得する前に待機する
+            if segment_sequence > 0:
+                previous_segment = self._segments[segment_sequence - 1]
+                # 直前セグメントの完了時には次のセグメントが Encoding に進むため、完了後の状態を再確認する
+                if previous_segment.encode_status == 'Encoding':
+                    # シークやセッション終了で直前のエンコードが中断された場合は、このリクエストも取得中断として終了する
+                    if len(await asyncio.shield(previous_segment.encoded_segment_ts_future)) == 0:
+                        return None
+                    continue
+
             async with self._video_encoding_task_lock:
                 # ロック待ちの間に終了処理が始まった場合は、新しいエンコードタスクを作成しない
                 if self._is_destroyed is True:
                     return None
+
+                # ロック待ちの間に直前セグメントのエンコードが始まった場合は、ロックを解放してその完了を待つ
+                if segment_sequence > 0 and self._segments[segment_sequence - 1].encode_status == 'Encoding':
+                    continue
 
                 # ロック待ちの間に他のリクエストがすでにエンコードを開始している可能性があるため再確認する
                 if segment.encode_status == 'Pending':
@@ -846,8 +869,28 @@ class VideoStream:
                     self.__registerVideoEncodingTaskRef(self._video_encoding_task_ref)
                     logging.info(f'{self.log_prefix}[Segment {encoding_start_sequence}] New Encoding Task Started.')
 
+            # 起動済みのタスクが生成するセグメントデータを、この後の Future で受け取る
+            break
+
         # セグメントデータの Future が完了したらそのデータを返す
-        encoded_segment_ts = await asyncio.shield(segment.encoded_segment_ts_future)
+        segment_future = segment.encoded_segment_ts_future
+        encoded_segment_ts = await asyncio.shield(segment_future)
+
+        # シークやセッション終了で空データを受け取ったリクエストは、取得中断として終了する
+        ## シーク前のセグメントは新しいタスクの処理対象から外れる場合があるため、必要な再取得はクライアントに委ねる
+        if len(encoded_segment_ts) == 0:
+            # Future の交換とセッションの終了を、取得中断の判定に使う
+            if self._is_destroyed is True or segment.encoded_segment_ts_future is not segment_future:
+                return None
+
+            # Future が交換されず空データで完了した場合は、エンコーダーの異常終了として取得処理を終了する
+            raise RuntimeError(f'Encoded segment is empty. [sequence: {segment_sequence}]')
+
+        # 副音声トラックは同じエンコード結果から要求時に抽出し、セッション内には多重化済みデータだけを保持する
+        result_segment_ts = encoded_segment_ts
+        if audio == 'secondary':
+            result_segment_ts = TSSecondaryAudioExtractor.extract(encoded_segment_ts)
+
         segment.is_encoded_segment_ts_future_readed = True
 
         # 読み取り済みのセグメントが MAX_READED_SEGMENTS 個以上ある場合、一番古いセグメントのデータを初期化する
@@ -858,7 +901,7 @@ class VideoStream:
             await oldest_segment.resetState()
             logging.info(f'{self.log_prefix}[Segment {oldest_segment.sequence_index}] Reset segment data to free memory.')
 
-        return encoded_segment_ts
+        return result_segment_ts
 
 
     async def __cancelVideoEncodingTask(
@@ -934,6 +977,12 @@ class VideoStream:
             # 起動中のエンコードタスクがあればキャンセルする
             # この時点ですでにエンコードを完了して終了している場合もある
             await self.__cancelVideoEncodingTask()
+
+            # セグメントの完成を待つリクエストも、セッション終了に伴う取得中断として解放する
+            for segment in self._segments:
+                # 完了済みの結果は保持し、待機中の Future だけを空データで完了する
+                if not segment.encoded_segment_ts_future.done():
+                    segment.encoded_segment_ts_future.set_result(b'')
 
             # すべての HLS セグメントと、アクティブな間保持されていたインスタンスを削除する
             ## 今後同じセッション ID が指定された場合は新たに別のインスタンスが生成される

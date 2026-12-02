@@ -3,13 +3,13 @@ from __future__ import annotations
 
 import asyncio
 import pathlib
-import tempfile
 import time
 from datetime import datetime
 from typing import Literal
 
 import anyio
 import typer
+from tortoise.queryset import QuerySet
 
 from app import logging, schemas
 from app.config import LoadConfig
@@ -169,18 +169,20 @@ class CMSectionsDetector:
             if db_recorded_video is not None:
                 previous_status = db_recorded_video.cm_analysis_status
                 previous_error = db_recorded_video.cm_analysis_error
-                db_recorded_video.cm_analysis_status = 'Analyzing'
-                db_recorded_video.cm_analysis_error = None
+                # 録画ファイルが取得後に別のパスへ移動・差し替えされた場合は、古い入力で解析を開始しない
+                updated_count = await RecordedVideo.filter(
+                    id=db_recorded_video.id, file_path=str(self.file_path), file_hash=db_recorded_video.file_hash,
+                ).update(
+                    cm_analysis_status='Analyzing',
+                    cm_analysis_error=None,
+                    cm_analysis_started_at=started_at,
+                    cm_analysis_completed_at=None,
+                    cm_analysis_elapsed_time=None,
+                    updated_at=started_at,
+                )
+                if updated_count == 0:
+                    return 'Failed'
                 db_recorded_video.cm_analysis_started_at = started_at
-                db_recorded_video.cm_analysis_completed_at = None
-                db_recorded_video.cm_analysis_elapsed_time = None
-                await db_recorded_video.save(update_fields=[
-                    'cm_analysis_status',
-                    'cm_analysis_error',
-                    'cm_analysis_started_at',
-                    'cm_analysis_completed_at',
-                    'cm_analysis_elapsed_time',
-                ])
                 db_analysis_run = await CMAnalysisRun.create(
                     recorded_video=db_recorded_video,
                     status='Analyzing',
@@ -224,18 +226,14 @@ class CMSectionsDetector:
                 elapsed_time = time.perf_counter() - start_time
                 # CM 区間情報と解析完了状態を同時に更新する
                 # 正常に解析して CM がなかった場合だけ [] を設定し、失敗とは明確に区別する
-                db_recorded_video.cm_sections = cm_sections
-                db_recorded_video.cm_analysis_status = 'Completed'
-                db_recorded_video.cm_analysis_error = None
-                db_recorded_video.cm_analysis_completed_at = completed_at
-                db_recorded_video.cm_analysis_elapsed_time = elapsed_time
-                await db_recorded_video.save(update_fields=[
-                    'cm_sections',
-                    'cm_analysis_status',
-                    'cm_analysis_error',
-                    'cm_analysis_completed_at',
-                    'cm_analysis_elapsed_time',
-                ])
+                await self.__currentAnalysis(db_recorded_video).update(
+                    cm_sections=cm_sections,
+                    cm_analysis_status='Completed',
+                    cm_analysis_error=None,
+                    cm_analysis_completed_at=completed_at,
+                    cm_analysis_elapsed_time=elapsed_time,
+                    updated_at=completed_at,
+                )
                 assert db_analysis_run is not None
                 db_analysis_run.status = 'Completed'
                 db_analysis_run.cm_sections = cm_sections
@@ -269,16 +267,13 @@ class CMSectionsDetector:
             )
             if db_recorded_video is not None:
                 assert previous_status is not None
-                db_recorded_video.cm_analysis_status = previous_status
-                db_recorded_video.cm_analysis_error = previous_error
-                db_recorded_video.cm_analysis_completed_at = completed_at
-                db_recorded_video.cm_analysis_elapsed_time = elapsed_time
-                await db_recorded_video.save(update_fields=[
-                    'cm_analysis_status',
-                    'cm_analysis_error',
-                    'cm_analysis_completed_at',
-                    'cm_analysis_elapsed_time',
-                ])
+                await self.__currentAnalysis(db_recorded_video).update(
+                    cm_analysis_status=previous_status,
+                    cm_analysis_error=previous_error,
+                    cm_analysis_completed_at=completed_at,
+                    cm_analysis_elapsed_time=elapsed_time,
+                    updated_at=completed_at,
+                )
             if db_analysis_run is not None:
                 db_analysis_run.status = 'Canceled'
                 db_analysis_run.stage_results = stage_results
@@ -317,6 +312,27 @@ class CMSectionsDetector:
             )
 
 
+    @staticmethod
+    def __currentAnalysis(recorded_video: RecordedVideo) -> QuerySet[RecordedVideo]:
+        """
+        同じ内容の録画に対して今回開始した CM 解析が今も有効な場合だけ更新するクエリを返す。
+        移動先で別の解析が始まった場合や、録画ファイルが同じパスで差し替わった場合に、
+        古い解析結果やキャンセル時の状態が現在の録画に書き戻されるのを防ぐ。
+
+        Args:
+            recorded_video (RecordedVideo): 解析開始時の録画ファイル情報。
+
+        Returns:
+            QuerySet[RecordedVideo]: 今回の解析状態を更新できる録画ファイル。
+        """
+        return RecordedVideo.filter(
+            id=recorded_video.id,
+            file_hash=recorded_video.file_hash,
+            cm_analysis_status='Analyzing',
+            cm_analysis_started_at=recorded_video.cm_analysis_started_at,
+        )
+
+
     async def __saveFailure(
         self,
         error: schemas.CMAnalysisError,
@@ -348,21 +364,18 @@ class CMSectionsDetector:
         if db_recorded_video is not None:
             # 以前の正常な cm_sections は消さず、再生画面で引き続き利用できるようにする
             # 通常ユーザーも取得できる録画 API には、ファイルパスを含み得る診断詳細を公開しない
-            db_recorded_video.cm_analysis_status = 'Failed'
-            db_recorded_video.cm_analysis_error = schemas.CMAnalysisError(
-                stage=error['stage'],
-                message=error['message'],
-                exit_code=error['exit_code'],
-                detail=None,
+            await self.__currentAnalysis(db_recorded_video).update(
+                cm_analysis_status='Failed',
+                cm_analysis_error=schemas.CMAnalysisError(
+                    stage=error['stage'],
+                    message=error['message'],
+                    exit_code=error['exit_code'],
+                    detail=None,
+                ),
+                cm_analysis_completed_at=completed_at,
+                cm_analysis_elapsed_time=elapsed_time,
+                updated_at=completed_at,
             )
-            db_recorded_video.cm_analysis_completed_at = completed_at
-            db_recorded_video.cm_analysis_elapsed_time = elapsed_time
-            await db_recorded_video.save(update_fields=[
-                'cm_analysis_status',
-                'cm_analysis_error',
-                'cm_analysis_completed_at',
-                'cm_analysis_elapsed_time',
-            ])
         if db_analysis_run is not None:
             db_analysis_run.status = 'Failed'
             db_analysis_run.stage_results = stage_results
@@ -402,7 +415,7 @@ class CMSectionsDetector:
         # chapter_exe・dtvindex・join_logo_scp・標準解析スクリプトが揃っていなければ解析できない
         # logoframe は LGD がない場合も含めて任意なので、必須ツールには含めない
         required_paths = [chapter_exe_path, dtvindex_path, join_logo_scp_path, jls_command_path]
-        missing_paths = [path.name for path in required_paths if path.is_file() is False]
+        missing_paths = [path.name for path in required_paths if not await anyio.Path(path).is_file()]
         if missing_paths:
             raise CMAnalysisFailure(
                 'Preparation',
@@ -411,8 +424,8 @@ class CMSectionsDetector:
             )
 
         # 各ツールの中間ファイルは録画フォルダへ残さず、一時ディレクトリ内だけで管理する
-        with tempfile.TemporaryDirectory(prefix='konomitv-cm-analysis-') as temporary_directory:
-            temporary_path = pathlib.Path(temporary_directory)
+        async with anyio.TemporaryDirectory(prefix='konomitv-cm-analysis-') as temporary_directory:
+            temporary_path = anyio.Path(temporary_directory)
             chapter_output_path = temporary_path / 'chapter.txt'
             logo_output_path = temporary_path / 'logo.txt'
             trim_output_path = temporary_path / 'trim.avs'
@@ -431,7 +444,7 @@ class CMSectionsDetector:
                 ],
                 stage_results,
             )
-            if chapter_return_code != 0 or chapter_output_path.is_file() is False:
+            if chapter_return_code != 0 or await chapter_output_path.is_file() is False:
                 self.__markLastStageFailed(
                     stage_results,
                     'chapter_exe did not produce its expected output file.',
@@ -447,7 +460,7 @@ class CMSectionsDetector:
             # 既存 LGD がなくてもサービス ID が分かる場合は、logoframe に検出用 LGD の生成と世代管理を委ねる
             logo_file_path = await self.__findLogoFile()
             logoframe_command: list[str] | None = None
-            if logoframe_path.is_file() is True:
+            if await anyio.Path(logoframe_path).is_file():
                 logoframe_command = [
                     str(logoframe_path),
                     str(self.file_path),
@@ -478,7 +491,7 @@ class CMSectionsDetector:
                         logoframe_command,
                         stage_results,
                     )
-                if logo_return_code != 0 or logo_output_path.is_file() is False:
+                if logo_return_code != 0 or await logo_output_path.is_file() is False:
                     self.__markLastStageFailed(
                         stage_results,
                         'logoframe did not produce logo interval data; analysis continued without it.',
@@ -487,7 +500,7 @@ class CMSectionsDetector:
                         f'{self.file_path}: logoframe failed with exit code {logo_return_code}; '
                         f'continuing without logo data: {logo_stderr[-4000:]}'
                     )
-                    logo_output_path.unlink(missing_ok=True)
+                    await logo_output_path.unlink(missing_ok=True)
             else:
                 stage_results.append(schemas.CMAnalysisStageResult(
                     stage='LogoFrame',
@@ -507,7 +520,7 @@ class CMSectionsDetector:
                 '-setup', '',
                 '-syscode', 'UTF8N',
             ]
-            if logo_output_path.is_file() is True:
+            if await logo_output_path.is_file() is True:
                 join_logo_scp_command[1:1] = ['-inlogo', str(logo_output_path)]
 
             join_return_code, _, join_stderr = await self.__runStage(
@@ -517,8 +530,8 @@ class CMSectionsDetector:
             )
             if (
                 join_return_code != 0 or
-                trim_output_path.is_file() is False or
-                jls_detail_output_path.is_file() is False
+                await trim_output_path.is_file() is False or
+                await jls_detail_output_path.is_file() is False
             ):
                 self.__markLastStageFailed(
                     stage_results,
@@ -819,7 +832,7 @@ class CMSectionsDetector:
 
 if __name__ == "__main__":
     # デバッグ用: 録画ファイルの CM 区間を検出する
-    # Usage: poetry run python -m app.metadata.CMSectionsDetector /path/to/recorded_file.ts
+    # Usage: uv run python -m app.metadata.CMSectionsDetector /path/to/recorded_file.ts
     def main(
         file_path: pathlib.Path = typer.Argument(
             ...,

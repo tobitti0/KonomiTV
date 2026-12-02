@@ -23,6 +23,7 @@ export interface ICommentData {
 
 interface IWatchSessionInfo {
     is_success: boolean;
+    is_cancelled?: boolean;
     detail: string;
     message_server_url?: string;
     thread_id?: string;
@@ -60,6 +61,10 @@ class LiveCommentManager implements PlayerManager {
     // 再接続中かどうか
     private reconnecting = false;
 
+    // 最後に正常に接続できてから、連続して再接続を試みた回数
+    // reconnect() で加算し、コメントセッションで過去コメントを受信し終えた時点 (正常に接続できた時点) で 0 に戻す
+    private reconnect_count = 0;
+
     // 破棄済みかどうか
     private destroyed = false;
 
@@ -72,9 +77,38 @@ class LiveCommentManager implements PlayerManager {
     }
 
 
+    /**
+     * 破棄済みかどうかを返す
+     * await を跨ぐ非同期処理では TypeScript の制御フロー解析が this.destroyed を false に狭めるため、メソッド経由で参照する
+     * @returns 破棄済みの場合は true
+     */
+    private isDestroyed(): boolean {
+        return this.destroyed;
+    }
+
+
     private get watch_session_type(): 'ニコニコ実況' | 'NX-Jikkyo ' {
         // 英字と日本語の間にスペースを入れるため、意図的に "NX-Jikkyo " の末尾にスペースを付けている
         return this.watch_session?.url.includes('nicovideo.jp') === true ? 'ニコニコ実況' : 'NX-Jikkyo ';
+    }
+
+
+    /**
+     * 接続の切断や再接続に関する通知をプレイヤーに表示すべきかどうか
+     * コメントサーバーが停止している間は再接続の失敗が 3 秒ごとに続き、そのたびに通知が表示されてしまう
+     * 実況を利用しない利用者にとっても煩わしいため、連続して 3 回再接続を試みても接続できない場合は、
+     * 裏では再接続を続けたまま (復旧したら即座にコメントを受信できるようにしたまま) 通知だけを表示しないようにする
+     */
+    private get should_show_connection_notice(): boolean {
+        // 連続して 3 回再接続を試みても接続できていない
+        if (this.reconnect_count >= 3) {
+            return false;
+        }
+        // 「再起動しています…」の通知を上書きしないようにする
+        if (this.player.template.notice.textContent!.includes('再起動しています…') === true) {
+            return false;
+        }
+        return true;
     }
 
 
@@ -88,11 +122,20 @@ class LiveCommentManager implements PlayerManager {
         // 破棄済みかどうかのフラグを下ろす
         this.destroyed = false;
 
+        // チャンネル切り替えなどで新たに接続し直すので、再接続を試みた回数をリセットする
+        this.reconnect_count = 0;
+
         // ユーザー情報を事前にキャッシュさせておく
         await user_store.fetchUser();
+        if (this.isDestroyed() === true) {
+            return;
+        }
 
         // 視聴セッションを初期化
         const watch_session_info = await this.initWatchSession();
+        if (this.isDestroyed() === true || watch_session_info.is_cancelled === true) {
+            return;
+        }
         if (watch_session_info.is_success === false) {
 
             // 初期化に失敗した際のエラーメッセージを設定する
@@ -129,9 +172,26 @@ class LiveCommentManager implements PlayerManager {
         // サーバーから disconnect メッセージが送られてきた際のフラグ
         let is_disconnect_message_received = false;
 
+        // 破棄済み、またはチャンネル情報が未確定・離脱後のダミー値 (NID0-SID0) の場合は API を呼ばずに終了する
+        const channel_id = channels_store.channel.current.id;
+        if (this.destroyed === true || channel_id === 'NID0-SID0') {
+            return {
+                is_success: false,
+                is_cancelled: true,
+                detail: '',
+            };
+        }
+
         // 視聴セッション WebSocket の URL を取得
         // 実際は旧ニコニコ生放送の WebSocket API と互換性がある NX-Jikkyo の WebSocket API の URL が返る
-        const websocket_info = await Channels.fetchWebSocketInfo(channels_store.channel.current.id);
+        const websocket_info = await Channels.fetchWebSocketInfo(channel_id);
+        if (this.isDestroyed() === true) {
+            return {
+                is_success: false,
+                is_cancelled: true,
+                detail: '',
+            };
+        }
         if (websocket_info === null) {
             return {
                 is_success: false,
@@ -179,12 +239,15 @@ class LiveCommentManager implements PlayerManager {
             // ニコニコ生放送からエラーが返された: 普通発生しないため警告メッセージとして表示
             } else if (websocket_info.nicolive_watch_session_error !== null) {
                 console.warn(`[LiveCommentManager][WatchSession] Failed to get Nicolive watch session URL. (${websocket_info.nicolive_watch_session_error})`);
-                this.player.notice(`${websocket_info.nicolive_watch_session_error}代わりに NX-Jikkyo にコメントします。`, undefined, undefined, '#FFA86A');
+                if (this.should_show_connection_notice === true) {
+                    this.player.notice(`${websocket_info.nicolive_watch_session_error}代わりに NX-Jikkyo にコメントします。`, undefined, undefined, '#FFA86A');
+                }
             }
         }
 
         // 視聴セッション WebSocket を開く
         console.log(`[LiveCommentManager][WatchSession] Connected to ${watch_session_url}`);
+        const current_abort_signal = this.abort_controller.signal;
         this.watch_session = new WebSocket(watch_session_url);
 
         // 視聴セッションの接続が開かれたとき
@@ -200,10 +263,10 @@ class LiveCommentManager implements PlayerManager {
                 },
             }));
 
-        }, { signal: this.abort_controller.signal });
+        }, { signal: current_abort_signal });
 
         // 視聴セッションの接続が閉じられたとき（ネットワークが切断された場合など）
-        const on_close = async (event: CloseEvent | Event) => {
+        const on_close = async (event: CloseEvent) => {
 
             // すでに disconnect メッセージが送られてきている場合は何もしない
             if (is_disconnect_message_received === true) {
@@ -211,8 +274,8 @@ class LiveCommentManager implements PlayerManager {
             }
 
             // 接続切断の理由を表示
-            const code = (event instanceof CloseEvent) ? event.code : 'Error';
-            if (this.player.template.notice.textContent!.includes('再起動しています…') === false) {
+            const code = event.code;
+            if (this.should_show_connection_notice === true) {
                 this.player.notice(`${this.watch_session_type}との接続が切断されました。(Code: ${code})`, undefined, undefined, '#FF6F6A');
             }
             console.error(`[LiveCommentManager][WatchSession] Connection closed. (Code: ${code})`);
@@ -220,11 +283,15 @@ class LiveCommentManager implements PlayerManager {
             // 3 秒ほど待ってから再接続する
             // ニコ生側から切断された場合と異なりネットワークが切断された可能性が高いので、間を多めに取る
             await Utils.sleep(3);
+            if (this.destroyed === true || current_abort_signal.aborted === true) {
+                return;
+            }
             await this.reconnect();
 
         };
-        this.watch_session.addEventListener('close', on_close, { signal: this.abort_controller.signal });
-        this.watch_session.addEventListener('error', on_close, { signal: this.abort_controller.signal });
+        // error イベントは接続に失敗したときに close イベントの直前に必ず発火し、失敗の詳細も持たないため、close イベントだけで処理する
+        // error イベントでも処理すると、1回の切断で切断の通知が2回表示され、reconnect() も2回呼ばれる
+        this.watch_session.addEventListener('close', on_close, { signal: current_abort_signal });
 
         // 視聴セッション WebSocket からメッセージを受信したとき
         // 視聴セッションはコメント送信時のために維持し続ける必要がある
@@ -299,13 +366,16 @@ class LiveCommentManager implements PlayerManager {
                     }
 
                     // エラー情報を表示
-                    if (this.player.template.notice.textContent!.includes('再起動しています…') === false) {
+                    if (this.should_show_connection_notice === true) {
                         this.player.notice(error, undefined, undefined, '#FF6F6A');
                     }
                     console.error(`[LiveCommentManager][WatchSession] Error occurred. (Code: ${message.data.code})`);
 
                     // 3 秒ほど待ってから再接続する
                     await Utils.sleep(3);
+                    if (this.destroyed === true || current_abort_signal.aborted === true) {
+                        return;
+                    }
                     await this.reconnect();
                     break;
                 }
@@ -335,7 +405,7 @@ class LiveCommentManager implements PlayerManager {
                             disconnect_reason = `${this.watch_session_type}の番組の座席を取得できませんでした。`;
                             break;
                         case 'END_PROGRAM':
-                            disconnect_reason = `${this.watch_session_type}がリセットされたか、コミュニティの番組が終了しました。`;
+                            disconnect_reason = `${this.watch_session_type}がリセットされたか、実況枠番組が終了しました。`;
                             break;
                         case 'PING_TIMEOUT':
                             disconnect_reason = 'コメントサーバーとの接続生存確認に失敗しました。';
@@ -358,23 +428,35 @@ class LiveCommentManager implements PlayerManager {
                     }
 
                     // 接続切断の理由を表示
-                    if (this.player.template.notice.textContent!.includes('再起動しています…') === false) {
+                    if (this.should_show_connection_notice === true) {
                         this.player.notice(disconnect_reason, undefined, undefined, '#FF6F6A');
                     }
                     console.error(`[LiveCommentManager][WatchSession] Disconnected. (Reason: ${message.data.reason})`);
 
                     // 3 秒ほど待ってから再接続する
                     await Utils.sleep(3);
+                    if (this.destroyed === true || current_abort_signal.aborted === true) {
+                        return;
+                    }
                     await this.reconnect();
                     break;
                 }
             }
 
-        }, { signal: this.abort_controller.signal });
+        }, { signal: current_abort_signal });
 
         // コメントサーバーへの接続情報を返す
         // イベント内で値を返すため、Promise で包む
         return new Promise((resolve) => {
+            // 接続情報の受信前にセッションが破棄・中断された場合も待機中の Promise を解放する
+            current_abort_signal.addEventListener('abort', () => {
+                resolve({
+                    is_success: false,
+                    is_cancelled: true,
+                    detail: '',
+                });
+            }, { once: true });
+
             this.watch_session!.addEventListener('message', async (event) => {
                 const message = JSON.parse(event.data);
 
@@ -452,6 +534,7 @@ class LiveCommentManager implements PlayerManager {
         const comments_buffer: ICommentData[] = [];
 
         // コメントセッション WebSocket を開く
+        const current_abort_signal = this.abort_controller.signal;
         this.comment_session = new WebSocket(comment_session_info.message_server_url!);
 
         // コメントセッション WebSocket を開いたとき
@@ -476,14 +559,14 @@ class LiveCommentManager implements PlayerManager {
                 {ping: {content: 'rf:0'}},
             ]));
 
-        }, { signal: this.abort_controller.signal });
+        }, { signal: current_abort_signal });
 
         // コメントセッションの接続が閉じられたとき（ネットワークが切断された場合など）
-        const on_close = async (event: CloseEvent | Event) => {
+        const on_close = async (event: CloseEvent) => {
 
             // 接続切断の理由を表示
-            const code = (event instanceof CloseEvent) ? event.code : 'Error';
-            if (this.player.template.notice.textContent!.includes('再起動しています…') === false) {
+            const code = event.code;
+            if (this.should_show_connection_notice === true) {
                 this.player.notice(`NX-Jikkyo との接続が切断されました。(Code: ${code})`, undefined, undefined, '#FF6F6A');
             }
             console.error(`[LiveCommentManager][CommentSession] Connection closed. (Code: ${code})`);
@@ -492,10 +575,14 @@ class LiveCommentManager implements PlayerManager {
             // ニコ生側から切断された場合と異なりネットワークが切断された可能性が高いので、間を多めに取る
             // 視聴セッション側が同時に切断され再接続中の場合、this.reconnect() は何も行わない
             await Utils.sleep(3);
+            if (this.destroyed === true || current_abort_signal.aborted === true) {
+                return;
+            }
             await this.reconnect();
         };
-        this.comment_session.addEventListener('close', on_close, { signal: this.abort_controller.signal });
-        this.comment_session.addEventListener('error', on_close, { signal: this.abort_controller.signal });
+        // error イベントは接続に失敗したときに close イベントの直前に必ず発火し、失敗の詳細も持たないため、close イベントだけで処理する
+        // error イベントでも処理すると、1回の切断で切断の通知が2回表示され、reconnect() も2回呼ばれる
+        this.comment_session.addEventListener('close', on_close, { signal: current_abort_signal });
 
         // 受信したコメントをイベントリスナーに送信する関数
         // スロットルを設定し、333ms 未満の間隔でイベントが発火しないようにする
@@ -503,7 +590,7 @@ class LiveCommentManager implements PlayerManager {
             if (Utils.isSafari() === false) {
                 console.debug('[LiveCommentManager][CommentSession] Comments buffer length:', comments_buffer.length);
             }
-            if (this.destroyed === false) {  // まだ破棄されていない場合のみイベントを発火
+            if (this.destroyed === false && current_abort_signal.aborted === false) {  // まだ破棄・切断されていない場合のみイベントを発火
                 player_store.event_emitter.emit('CommentReceived', {
                     is_initial_comments: false,
                     comments: comments_buffer,
@@ -532,7 +619,12 @@ class LiveCommentManager implements PlayerManager {
             // この時点で初期コメントを一気にイベントリスナーに送信する
             if (message.ping !== undefined && message.ping.content === 'rf:0') {
                 initial_comments_received = true;
-                if (this.destroyed === false) {  // まだ破棄されていない場合のみイベントを発火
+
+                // コメントサーバーに正常に接続できたので、再接続を試みた回数をリセットする
+                // 以降に接続が切断された場合は、再び切断や再接続の通知が表示される
+                this.reconnect_count = 0;
+
+                if (this.destroyed === false && current_abort_signal.aborted === false) {  // まだ破棄・切断されていない場合のみイベントを発火
                     player_store.event_emitter.emit('CommentReceived', {
                         is_initial_comments: true,
                         comments: initial_comments_buffer,
@@ -591,6 +683,9 @@ class LiveCommentManager implements PlayerManager {
                 console.debug(`[LiveCommentManager][CommentSession] Delay: ${comment_delay_time} sec.`);
             }
             await Utils.sleep(comment_delay_time);
+            if (this.destroyed === true || current_abort_signal.aborted === true) {
+                return;
+            }
 
             // コメントを一時バッファに格納し、スロットルを設定してイベントリスナーに送信する
             // コメントの受信間隔が 333ms 以上あれば、今回のコールバックで取得したコメントがダイレクトにイベントリスナーに送信される
@@ -607,7 +702,7 @@ class LiveCommentManager implements PlayerManager {
                 });
             }
 
-        }, { signal: this.abort_controller.signal });
+        }, { signal: current_abort_signal });
     }
 
 
@@ -761,6 +856,11 @@ class LiveCommentManager implements PlayerManager {
     private async reconnect(): Promise<void> {
         const player_store = usePlayerStore();
 
+        // すでに破棄済みの場合は再接続しない
+        if (this.destroyed === true) {
+            return;
+        }
+
         // 現在再接続中ではない && 視聴セッションとコメントセッションのどちらも開かれている場合のみ終了
         // 現在再接続中であっても視聴セッションとコメントセッションのどちらかが閉じられている場合は、
         // this.initWatchSession() から再帰的に reconnect() が呼ばれた可能性が高いため続行する
@@ -777,15 +877,23 @@ class LiveCommentManager implements PlayerManager {
         // 再接続を開始
         this.reconnecting = true;
         console.warn('[LiveCommentManager] Reconnecting...');
-        if (this.player.template.notice.textContent!.includes('再起動しています…') === false) {
+        if (this.should_show_connection_notice === true) {
             this.player.notice(`${this.watch_session_type}に再接続しています…`);
         }
 
-        // 前の視聴セッション・コメントセッションを破棄
-        await this.destroy();
+        // 再接続を試みた回数を加算する
+        // 通知を表示するかの判定より後に加算し、切断と再接続の通知がそれぞれ 3 回ずつ表示されるようにする
+        this.reconnect_count++;
+
+        // 前の視聴セッション・コメントセッションを閉じる (外部からの破棄ではないため this.destroyed は変更しない)
+        this.closeSessions();
 
         // 視聴セッションを再初期化
         const watch_session_info = await this.initWatchSession();
+        if (this.isDestroyed() === true || watch_session_info.is_cancelled === true) {
+            this.reconnecting = false;
+            return;
+        }
         if (watch_session_info.is_success === false) {
 
             // 初期化に失敗した際のエラーメッセージを設定する
@@ -809,10 +917,6 @@ class LiveCommentManager implements PlayerManager {
         // 取得したコメントサーバーへの接続情報を使い、非同期でコメントセッションを初期化
         this.initCommentSession(watch_session_info);
 
-        // ここまできたら再初期化が完了しているので破棄済みかどうかのフラグを false にする
-        // ここでフラグを false にしないと再接続後にコメントリストにコメントが送信されない
-        this.destroyed = false;
-
         // 再接続完了
         this.reconnecting = false;
         console.warn('[LiveCommentManager] Reconnected.');
@@ -820,9 +924,9 @@ class LiveCommentManager implements PlayerManager {
 
 
     /**
-     * 視聴セッションとコメントセッションをそれぞれ閉じる
+     * 視聴セッションとコメントセッション、および付随するタイマー・イベントリスナーを閉じる
      */
-    public async destroy(): Promise<void> {
+    private closeSessions(): void {
         const player_store = usePlayerStore();
 
         // セッションに紐いているすべての EventListener を解除
@@ -851,9 +955,19 @@ class LiveCommentManager implements PlayerManager {
 
         // 初期化に失敗した際のエラーメッセージを削除
         player_store.live_comment_init_failed_message = null;
+    }
 
-        // 破棄済みかどうかのフラグを立てる
+
+    /**
+     * 視聴セッションとコメントセッションをそれぞれ閉じる
+     */
+    public async destroy(): Promise<void> {
+
+        // 破棄済みかどうかのフラグを先に立て、進行中の初期化や再接続を中断させる
         this.destroyed = true;
+
+        // セッションと付随するリソースを閉じる
+        this.closeSessions();
 
         console.log('[LiveCommentManager] Destroyed.');
     }

@@ -2,7 +2,7 @@
     <router-link v-ripple class="series-card" :to="`/videos/series/${series.id}`">
         <div class="series-card__thumbnail">
             <img v-if="representativeProgram !== null" class="series-card__thumbnail-image" loading="lazy" decoding="async"
-                :src="`${Utils.api_base_url}/videos/${representativeProgram.id}/thumbnail`">
+                :src="Videos.getThumbnailURL(representativeProgram)">
             <div v-else class="series-card__thumbnail-empty">
                 <Icon icon="fluent:video-clip-multiple-16-regular" width="42px" />
             </div>
@@ -24,7 +24,8 @@
 import { computed } from 'vue';
 
 import { ISeries } from '@/services/Series';
-import Utils, { dayjs, SeriesUtils } from '@/utils';
+import Videos from '@/services/Videos';
+import { dayjs, SeriesUtils } from '@/utils';
 
 const props = defineProps<{
     series: ISeries;

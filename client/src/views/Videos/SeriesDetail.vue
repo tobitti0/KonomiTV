@@ -15,7 +15,7 @@
 
                     <section class="series-detail__hero">
                         <img v-if="representativeProgram !== null" class="series-detail__hero-image"
-                            :src="`${Utils.api_base_url}/videos/${representativeProgram.id}/thumbnail`">
+                            :src="Videos.getThumbnailURL(representativeProgram)">
                         <div class="series-detail__hero-shade"></div>
                         <div class="series-detail__hero-content">
                             <div class="series-detail__eyebrow">SERIES</div>
@@ -78,9 +78,9 @@ import Navigation from '@/components/Navigation.vue';
 import SPHeaderBar from '@/components/SPHeaderBar.vue';
 import RecordedProgramList from '@/components/Videos/RecordedProgramList.vue';
 import SeriesService, { ISeries } from '@/services/Series';
-import { IRecordedProgram } from '@/services/Videos';
+import Videos, { IRecordedProgram } from '@/services/Videos';
 import useSettingsStore from '@/stores/SettingsStore';
-import Utils, { dayjs, SeriesUtils } from '@/utils';
+import { dayjs, SeriesUtils } from '@/utils';
 
 const route = useRoute();
 const router = useRouter();

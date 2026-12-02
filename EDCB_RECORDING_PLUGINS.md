@@ -22,12 +22,12 @@
 
 ## 検証
 
-サーバーの Python 3.11 / Poetry 環境で実行します。
+サーバーの Python 3.13 / uv 環境で実行します。
 
 ```sh
 cd server
-poetry run python -m unittest discover -s tests -p 'test_recording_plugins.py' -v
-poetry run task lint
+uv run pytest -v tests/test_recording_plugins.py
+uv run task lint
 ```
 
 クライアントの依存関係をインストールした Node.js 環境で実行します。

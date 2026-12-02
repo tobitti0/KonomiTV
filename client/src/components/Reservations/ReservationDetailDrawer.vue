@@ -13,7 +13,7 @@
                     :class="{ 'reservation-detail-drawer__tab--active': activeTab === 'info' }"
                     @click="activeTab = 'info'">
                     <Icon icon="fluent:info-12-regular" width="20px" height="20px" />
-                    <span class="reservation-detail-drawer__tab-text">番組情報 {{ !showSettingsTab ? '（終了済み）' : '' }}</span>
+                    <span class="reservation-detail-drawer__tab-text">番組情報 {{ isPastProgram ? '（終了済み）' : '' }}</span>
                 </div>
                 <div v-if="showSettingsTab" v-ripple class="reservation-detail-drawer__tab"
                     :class="{ 'reservation-detail-drawer__tab--active': activeTab === 'settings' }"
@@ -277,9 +277,10 @@ const isEDCBBackend = computed(() => serverSettingsStore.is_loaded === true && s
 
 // 録画設定タブを表示するかどうか
 // - 実際の予約がある場合: 表示 (既存予約の設定編集)
-// - mock の予約がある場合 (予約なし): 表示 (新規予約前の設定カスタマイズ)
+// - mock の予約がある場合 (予約なし): EDCB の既定値が届いたら表示 (新規予約前の設定カスタマイズ)
 // - 過去番組の場合: 非表示
-const showSettingsTab = computed(() => hasReservation.value && !props.isPastProgram);
+const showSettingsTab = computed(() => hasReservation.value && !props.isPastProgram &&
+    (!isMockReservation.value || props.isReservationAddingEnabled));
 
 // 予約追加ボタンを表示するかどうか
 // mock の予約がある場合 (実際には予約なし) かつ過去番組でない場合に表示
@@ -320,6 +321,8 @@ watch(isVisible, (newValue) => {
     if (newValue) {
         // 開かれた時は番組情報タブを表示
         activeTab.value = 'info';
+        // 前に開いた予約で編集した設定を、新しい番組の既定値に持ち込まない
+        currentSettings.value = null;
         hasChanges.value = false;
         // ページ全体のスクロールを無効にする
         document.documentElement.classList.add('v-overlay-scroll-blocked');

@@ -140,6 +140,7 @@ export interface IServerSettings {
         recorded_folders: string[];
         exclude_scan_paths: string[];
         program_title_regexes: IProgramTitleRegexRule[];
+        recorded_folders_polling_interval: number;
     };
     capture: {
         upload_folders: string[];
@@ -214,6 +215,7 @@ export const IServerSettingsDefault: IServerSettings = {
         recorded_folders: [],
         exclude_scan_paths: [],
         program_title_regexes: DEFAULT_PROGRAM_TITLE_REGEX_RULES,
+        recorded_folders_polling_interval: 5.0,
     },
     capture: {
         upload_folders: [],

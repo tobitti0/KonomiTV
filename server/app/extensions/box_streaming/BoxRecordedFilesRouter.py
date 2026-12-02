@@ -185,7 +185,7 @@ async def BoxRecordingRegistrationAPI(
         RaiseBoxHTTPException(error)
     if metadata.name.lower().endswith('.ts') is False:
         raise HTTPException(
-            status_code = status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code = status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail = 'Only MPEG-TS recordings can be registered',
         )
 
@@ -320,7 +320,7 @@ async def BoxRecordingLinkAPI(
 
     if await RecordedProgram.filter(id=video_id).exists() is False:
         raise HTTPException(
-            status_code = status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code = status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail = 'Specified video_id was not found',
         )
     client = GetBoxClient()
@@ -332,7 +332,7 @@ async def BoxRecordingLinkAPI(
         RaiseBoxHTTPException(error)
     if metadata.name.lower().endswith('.ts') is False:
         raise HTTPException(
-            status_code = status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code = status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail = 'Only MPEG-TS recordings can be linked',
         )
     mapping = await BoxRecordingCatalog.link(video_id, metadata, 'manual')

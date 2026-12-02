@@ -54,7 +54,7 @@ def BuildFilteredSeriesQuery(
         broadcast_start_date > broadcast_end_date
     ):
         raise HTTPException(
-            status_code = status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code = status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail = 'broadcast_start_date must be earlier than or equal to broadcast_end_date',
         )
 
@@ -165,7 +165,7 @@ async def BuildSeriesSchemas(db_series_list: list[Series]) -> list[schemas.Serie
     ]
     db_recorded_programs = await RecordedProgram.filter(
         series_broadcast_period_id__in = broadcast_period_ids,
-    ).only(
+    ).exclude(recorded_video__status='Missing').only(
         *recorded_program_field_names,
         'channel_id',
         'series_broadcast_period_id',
@@ -327,7 +327,7 @@ async def SeriesAPI(
     if db_series is None:
         logging.warning(f'[SeriesRouter][SeriesAPI] Specified series_id was not found. [series_id: {series_id}]')
         raise HTTPException(
-            status_code = status.HTTP_422_UNPROCESSABLE_ENTITY,
+            status_code = status.HTTP_422_UNPROCESSABLE_CONTENT,
             detail = 'Specified series_id was not found',
         )
 

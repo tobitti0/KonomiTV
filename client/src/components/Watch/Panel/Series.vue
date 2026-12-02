@@ -40,7 +40,7 @@
                     :disabled="program.recorded_video.status !== 'Recorded'"
                     @click="openProgram(program)">
                     <div class="series-panel__episode-thumbnail">
-                        <img loading="lazy" decoding="async" :src="`${Utils.api_base_url}/videos/${program.id}/thumbnail`">
+                        <img loading="lazy" decoding="async" :src="Videos.getThumbnailURL(program)">
                         <div v-if="program.id === playerStore.recorded_program.id" class="series-panel__episode-playing">
                             <Icon icon="fluent:play-12-filled" width="14px" />
                             再生中
@@ -66,10 +66,10 @@
 import { computed, nextTick, ref, watch } from 'vue';
 import { useRouter } from 'vue-router';
 
-import { IRecordedProgram } from '@/services/Videos';
+import Videos, { IRecordedProgram } from '@/services/Videos';
 import usePlayerStore from '@/stores/PlayerStore';
 import useSettingsStore from '@/stores/SettingsStore';
-import Utils, { dayjs, ProgramUtils, SeriesUtils } from '@/utils';
+import { dayjs, ProgramUtils, SeriesUtils } from '@/utils';
 
 const router = useRouter();
 const playerStore = usePlayerStore();

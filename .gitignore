@@ -150,6 +150,7 @@ cython_debug/
 
 # config.yaml
 config.yaml
+config.test.yaml
 
 # Box Client Credentials Grant credentials
 box-credentials.json

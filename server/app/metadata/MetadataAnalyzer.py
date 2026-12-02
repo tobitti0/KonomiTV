@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, ClassVar, Literal, cast
 
 import typer
+from ariblib.packet import TransportStreamFile
 from biim.mpeg2ts import ts
 from pydantic import BaseModel, field_validator
 from rich import print
@@ -270,10 +271,10 @@ class MetadataAnalyzer:
         video_resolution_width: int | None = None
         video_resolution_height: int | None = None
         has_video_stream_changes: bool = False
-        primary_audio_codec: Literal['AAC-LC'] | None = None
+        primary_audio_codec: Literal['AAC-LC', 'HE-AAC'] | None = None
         primary_audio_channel: Literal['Monaural', 'Stereo', '5.1ch'] | None = None
         primary_audio_sampling_rate: int | None = None
-        secondary_audio_codec: Literal['AAC-LC'] | None = None
+        secondary_audio_codec: Literal['AAC-LC', 'HE-AAC'] | None = None
         secondary_audio_channel: Literal['Monaural', 'Stereo', '5.1ch'] | None = None
         secondary_audio_sampling_rate: int | None = None
 
@@ -285,7 +286,7 @@ class MetadataAnalyzer:
         full_probe, sample_probe, end_ts_offset = result
         logging.debug(f'{self.recorded_file_path}: FFprobe analysis completed.')
 
-        # MPEG-TS の TS パケットサイズが 188 以外であれば弾く（BDAV 等は非対応）
+        # MPEG-TS の TS パケットサイズが 188 と 192 (BD に BDAV 形式で記録された録画) 以外であれば弾く (204 等は非対応)
         if full_probe.format.format_name == 'mpegts':
             try:
                 sizes: list[int] = []
@@ -293,8 +294,8 @@ class MetadataAnalyzer:
                     if stream.ts_packetsize is None:
                         continue
                     sizes.append(int(stream.ts_packetsize))
-                if len(sizes) > 0 and any(size != 188 for size in sizes):
-                    first_bad = next(size for size in sizes if size != 188)
+                if len(sizes) > 0 and any(size not in (188, 192) for size in sizes):
+                    first_bad = next(size for size in sizes if size not in (188, 192))
                     logging.warning(f'{self.recorded_file_path}: Unsupported TS packet size detected: {first_bad} bytes.')
                     return None
             except Exception as ex:
@@ -405,8 +406,11 @@ class MetadataAnalyzer:
                     prof = audio_stream.profile
                     if prof is None or 'LC' in prof:
                         primary_audio_codec = 'AAC-LC'
+                    elif prof == 'HE-AAC':
+                        # ワンセグの AAC+SBR は HE-AAC として報告される (再生時は AAC-LC に変換するので再生できる)
+                        primary_audio_codec = 'HE-AAC'
                 if primary_audio_codec is None:
-                    # AAC-LC 以外のフォーマットは当面 KonomiTV で再生できない
+                    # AAC-LC・HE-AAC 以外のフォーマットは当面 KonomiTV で再生できない
                     logging.warning(f'{self.recorded_file_path}: Unsupported audio codec: {audio_stream.codec_name}. ignored.')
                     continue
                 ## チャンネル数
@@ -433,8 +437,11 @@ class MetadataAnalyzer:
                     prof = audio_stream.profile
                     if prof is None or 'LC' in prof:
                         secondary_audio_codec = 'AAC-LC'
+                    elif prof == 'HE-AAC':
+                        # ワンセグの AAC+SBR は HE-AAC として報告される (再生時は AAC-LC に変換するので再生できる)
+                        secondary_audio_codec = 'HE-AAC'
                 if secondary_audio_codec is None:
-                    # AAC-LC 以外のフォーマットは当面 KonomiTV で再生できない
+                    # AAC-LC・HE-AAC 以外のフォーマットは当面 KonomiTV で再生できない
                     logging.warning(f'{self.recorded_file_path}: Unsupported audio codec: {audio_stream.codec_name}. ignored.')
                     continue
                 ## チャンネル数
@@ -476,10 +483,13 @@ class MetadataAnalyzer:
         ## 現状 ariblib は先頭が sync_byte でない or 途中で同期が壊れる (破損した TS パケットが存在する) TS ファイルを想定していないため、
         ## ariblib に入力する録画ファイルは必ず正常な TS ファイルである必要がある
         ## ファイルの末尾の TS パケットだけ破損してるだけなら再生できるのでファイルサイズはチェックせず、ファイルの先頭が sync_byte であるかだけチェックする
-        ## ファイルの先頭1バイトだけを読み込んで sync_byte をチェックする
+        ## ファイルの最初の TS パケットの先頭1バイトだけを読み込んで sync_byte をチェックする
+        ## 192 バイトのパケットでは、先頭の4バイトの TP_extra_header の後ろに TS パケットが続く
         if container_format == 'MPEG-TS':
+            packet_size = self.__detectTSPacketSize()
             with self.recorded_file_path.open('rb') as f:
-                if f.read(1)[0] != 0x47:
+                f.seek(packet_size - ts.PACKET_SIZE)
+                if f.read(1) != ts.SYNC_BYTE:
                     logging.warning(f'{self.recorded_file_path}: sync_byte is missing. ignored.')
                     return None
 
@@ -545,32 +555,36 @@ class MetadataAnalyzer:
                     )
                     break
 
-            # TS ファイルに含まれる番組情報・チャンネル情報を解析する
+            # TS ファイルに含まれる録画開始時刻と録画終了時刻を解析する
+            ## TSInfoAnalyzer.analyze() は、EIT を読んだ位置が録画開始マージン (前の番組) だったときに次の番組を選ぶ判定で
+            ## 録画開始時刻を参照するため、番組情報より先に解析しておく
             analyzer = TSInfoAnalyzer(recorded_video, end_ts_offset=end_ts_offset, preferred_service_id=preferred_service_id)
+            recording_time = analyzer.analyzeRecordingTime()
+            if recording_time is not None:
+                recorded_video.recording_start_time = recording_time[0]
+                recorded_video.recording_end_time = recording_time[1]
+
+            # TS ファイルに含まれる番組情報・チャンネル情報を解析する
             recorded_program = analyzer.analyze()  # 取得失敗時は None が返る
             if recorded_program is not None:
                 logging.debug(f'{self.recorded_file_path}: MPEG-TS SDT/EIT analysis completed.')
-                # 取得成功時は録画開始時刻と録画終了時刻も解析する
-                recording_time = analyzer.analyzeRecordingTime()
-                if recording_time is not None:
-                    recorded_video.recording_start_time = recording_time[0]
-                    recorded_video.recording_end_time = recording_time[1]
             else:
                 # 取得失敗時、最終更新日時が現在時刻から30秒以内ならまだ録画中の可能性が高いので、None を返し DB には保存しない
                 if (now - recorded_video.file_modified_at).total_seconds() < 30:
                     logging.warning(f'{self.recorded_file_path}: MPEG-TS SDT/EIT analysis failed. (still recording?)')
                     return None
         else:
-            # 何らかのメタ情報から番組情報・チャンネル情報を解析する
+            # 何らかのメタ情報から録画開始時刻と録画終了時刻を解析する (番組情報より先に解析する理由は MPEG-TS の場合と同じ)
             analyzer = TSInfoAnalyzer(recorded_video)
+            recording_time = analyzer.analyzeRecordingTime()
+            if recording_time is not None:
+                recorded_video.recording_start_time = recording_time[0]
+                recorded_video.recording_end_time = recording_time[1]
+
+            # 何らかのメタ情報から番組情報・チャンネル情報を解析する
             recorded_program = analyzer.analyze()  # 取得失敗時は None が返る
             if recorded_program is not None:
                 logging.debug(f'{self.recorded_file_path}: {container_format} Service/Event analysis completed.')
-                # 取得成功時は録画開始時刻と録画終了時刻も解析する
-                recording_time = analyzer.analyzeRecordingTime()
-                if recording_time is not None:
-                    recorded_video.recording_start_time = recording_time[0]
-                    recorded_video.recording_end_time = recording_time[1]
 
         # MPEG-TS 形式ではなくメタ情報も存在しなければ番組情報は取得できないので、ファイル名などから最低限の情報を設定する
         # MPEG-TS 形式だが TS ファイルからチャンネル情報・番組情報を取得できなかった場合も同様
@@ -633,6 +647,57 @@ class MetadataAnalyzer:
             recorded_program.subtitle = parsed_program_title.subtitle
 
         return recorded_program
+
+
+    def matchesFileHash(self, file_hash: str) -> bool:
+        """
+        録画ファイルの中身が、指定されたハッシュで登録済みの録画と同じかを、メタデータを解析せずに判定する
+        録画ファイルの移動や名前の変更を、重い解析の前に照合するために使う
+        このメソッドは同期的なため、非同期メソッドから実行する際は asyncio.to_thread() で実行すること
+
+        Args:
+            file_hash (str): 登録済みの録画ファイルのハッシュ
+
+        Returns:
+            bool: 録画ファイルのハッシュが一致する場合は True
+        """
+
+        # ほとんどの録画は、ファイル全体を対象にしたハッシュで登録されている
+        try:
+            if self.__calculateFileHash(None) == file_hash:
+                return True
+        except ValueError:
+            return False
+
+        # 末尾がゼロ埋めされた TS は、analyze() と同じく、有効な TS データの終了位置までを対象にしたハッシュで登録されている
+        packet_size = self.__detectTSPacketSize()
+        with self.recorded_file_path.open('rb') as f:
+            f.seek(packet_size - ts.PACKET_SIZE)
+            if f.read(1) != ts.SYNC_BYTE:
+                return False
+        duration_result = self.__calculateTSFileDuration()
+        if duration_result is None:
+            return False
+        _, end_ts_offset = duration_result
+        try:
+            return self.__calculateFileHash(end_ts_offset) == file_hash
+        except ValueError:
+            return False
+
+
+    def __detectTSPacketSize(self) -> int:
+        """
+        録画ファイルの先頭から、ファイル上の TS パケットのバイト数を判定する
+        BD に BDAV 形式で記録された録画 (.m2ts) は、188 バイトの TS パケットの前に4バイトの TP_extra_header が付いた
+        192 バイトのパケットで構成されている
+        TSInfoAnalyzer が番組情報の解析に使う ariblib と同じ方法で判定し、シークする位置の計算を一致させる
+
+        Returns:
+            int: 192 バイトのパケットと判定したときは 192、それ以外は 188
+        """
+
+        with self.recorded_file_path.open('rb') as f:
+            return TransportStreamFile.detect_packet_size(f.read(TransportStreamFile.M2TS_PACKET_SIZE * 2))
 
 
     def __calculateFileHash(self, end_ts_offset: int | None, chunk_size: int = 1024 * 1024, num_chunks: int = 3) -> str:
@@ -714,19 +779,24 @@ class MetadataAnalyzer:
             # ファイルサイズを取得
             file_size = self.recorded_file_path.stat().st_size
 
+            # ファイル上の TS パケットサイズ (188 または 192) と、各パケットの先頭の TP_extra_header の長さ (188 バイトのパケットでは 0)
+            ## 192 バイトのパケットでは、先頭の4バイトの TP_extra_header の後ろに 188 バイトの TS パケットが続く
+            packet_size = self.__detectTSPacketSize()
+            header_size = packet_size - ts.PACKET_SIZE
+
             with self.recorded_file_path.open('rb') as f:
                 # --- 先頭ブロックからの PCR 抽出 ---
                 # 基本的にはファイル先頭の最初の TS パケットから PCR を取得する
                 f.seek(0)
                 head_data = f.read(search_block_size)
-                # 先頭ブロックが TS 同期バイト (0x47) で始まっていない場合、1バイトずつ探索して
+                # 先頭ブロックの最初の TS パケットが TS 同期バイト (0x47) で始まっていない場合、1バイトずつ探索して
                 # 最初の同期バイトの位置を特定する
-                if head_data and head_data[0] != ts.SYNC_BYTE[0]:
+                if len(head_data) > header_size and head_data[header_size] != ts.SYNC_BYTE[0]:
                     logging.info('Head data is not aligned; searching for sync byte...')
                     corrected_offset = None
-                    for idx in range(len(head_data)):
+                    for idx in range(header_size, len(head_data)):
                         if head_data[idx] == ts.SYNC_BYTE[0]:
-                            corrected_offset = idx
+                            corrected_offset = idx - header_size
                             break
                     if corrected_offset is not None:
                         head_data = head_data[corrected_offset:]
@@ -735,8 +805,8 @@ class MetadataAnalyzer:
                         return None
 
                 first_timestamp: float | None = None
-                for i in range(0, len(head_data), ts.PACKET_SIZE):
-                    packet = head_data[i : i + ts.PACKET_SIZE]
+                for i in range(0, len(head_data), packet_size):
+                    packet = head_data[i + header_size : i + packet_size]
                     if len(packet) < ts.PACKET_SIZE:
                         break
                     if packet[0] != ts.SYNC_BYTE[0]:
@@ -778,24 +848,24 @@ class MetadataAnalyzer:
                 start_offset = valid_data_end - search_block_size
                 if start_offset < 0:
                     start_offset = 0
-                # TS パケット境界に合わせるため、start_offset を ts.PACKET_SIZE の倍数に補正
-                start_offset = (start_offset // ts.PACKET_SIZE) * ts.PACKET_SIZE
+                # TS パケット境界に合わせるため、start_offset をファイル上の TS パケットサイズの倍数に補正
+                start_offset = (start_offset // packet_size) * packet_size
                 f.seek(start_offset)
                 tail_chunk = f.read(valid_data_end - start_offset)
 
                 # --- TS パケット同期の調整 ---
-                # 読み込んだ tail_chunk の先頭が TS 同期バイト (0x47) でない場合、同期位置を調整する
+                # 読み込んだ tail_chunk の最初の TS パケットが TS 同期バイト (0x47) で始まっていない場合、同期位置を調整する
                 offset_in_chunk = 0
-                if tail_chunk and tail_chunk[0] != ts.SYNC_BYTE[0]:
-                    for idx in range(len(tail_chunk)):
+                if len(tail_chunk) > header_size and tail_chunk[header_size] != ts.SYNC_BYTE[0]:
+                    for idx in range(header_size, len(tail_chunk)):
                         if tail_chunk[idx] == ts.SYNC_BYTE[0]:
-                            offset_in_chunk = idx
+                            offset_in_chunk = idx - header_size
                             break
 
                 # --- tail_chunk 内の TS パケットから有効な PCR 値を収集 ---
                 valid_pcrs: list[float] = []
-                for j in range(offset_in_chunk, len(tail_chunk) - ts.PACKET_SIZE + 1, ts.PACKET_SIZE):
-                    packet = tail_chunk[j : j + ts.PACKET_SIZE]
+                for j in range(offset_in_chunk, len(tail_chunk) - packet_size + 1, packet_size):
+                    packet = tail_chunk[j + header_size : j + packet_size]
                     if packet[0] != ts.SYNC_BYTE[0]:
                         continue
                     pcr_val = ts.pcr(packet)
@@ -838,9 +908,11 @@ class MetadataAnalyzer:
             bool: 映像 PID または映像コーデックが途中で変化している場合は True
         """
 
+        # サンプルの位置は、ファイル上の TS パケットサイズ (188 または 192) の倍数にそろえる
+        packet_size = self.__detectTSPacketSize()
         file_size = self.recorded_file_path.stat().st_size
         effective_size = min(end_ts_offset, file_size) if end_ts_offset is not None else file_size
-        if effective_size < ts.PACKET_SIZE * 100:
+        if effective_size < packet_size * 100:
             return False
 
         stream_infos: list[tuple[float, TSStreamInfo]] = []
@@ -852,14 +924,14 @@ class MetadataAnalyzer:
             if sample_ratio == 0.98:
                 sample_offset = ClosestMultiple(
                     max(effective_size - self.MAX_STREAM_SCAN_BYTES, 0),
-                    ts.PACKET_SIZE,
+                    packet_size,
                 )
             else:
-                sample_offset = ClosestMultiple(int(effective_size * sample_ratio), ts.PACKET_SIZE)
-            if sample_offset > effective_size - ts.PACKET_SIZE:
-                sample_offset = ClosestMultiple(max(effective_size - ts.PACKET_SIZE, 0), ts.PACKET_SIZE)
-            if sample_offset > effective_size - ts.PACKET_SIZE:
-                sample_offset = max(sample_offset - ts.PACKET_SIZE, 0)
+                sample_offset = ClosestMultiple(int(effective_size * sample_ratio), packet_size)
+            if sample_offset > effective_size - packet_size:
+                sample_offset = ClosestMultiple(max(effective_size - packet_size, 0), packet_size)
+            if sample_offset > effective_size - packet_size:
+                sample_offset = max(sample_offset - packet_size, 0)
 
             # 小さな録画では先頭サンプルだけでファイル全体を読めるため、末尾サンプルが同じ offset になることがある
             ## 同じ位置を重複して読むと検出力は増えず、判定材料の件数だけが水増しされるのでスキップする
@@ -918,6 +990,126 @@ class MetadataAnalyzer:
                 (KonomiTV で再生可能なファイルではない場合は None が返される)
         """
 
+        def ClearLeadingPartialAACFrames(sample_data: bytes, packet_size: int) -> bytes:
+            """
+            録画ファイルの途中から切り出した TS サンプルについて、音声ストリームごとに、
+            先頭の AAC (ADTS) フレームより前に残っている、ヘッダーが切り落とされたフレームの残りを 0x00 で埋める
+            ADTS フレームの区切りと PES の区切りが一致しないチャンネルでは、サンプルの最初の PES が前のフレームの途中から始まる
+            FFmpeg の AAC パーサーはこの残りの中にある 0xFFF を ADTS ヘッダーと取り違え、
+            ありえないチャンネル数やサンプルレートを音声ストリームの情報として返すことがあるため、取り違えの元になるバイトを消す
+
+            Args:
+                sample_data (bytes): 録画ファイルから TS パケット単位で切り出したサンプル
+                packet_size (int): ファイル上の TS パケットサイズ (188 または 192)
+
+            Returns:
+                bytes: 先頭の AAC フレームより前の音声データを 0x00 で埋めたサンプル (TS の構造と長さは元のサンプルのまま)
+            """
+
+            # 本物の ADTS ヘッダーと判断するのに必要な、同じ構成のヘッダーが連続する数
+            ## 0xFFF の偶然の一致が3回続けてフレーム長の位置にそろう確率は無視できる
+            REQUIRED_CONTINUOUS_HEADERS = 3
+            # 先頭の AAC フレームを探す、音声ストリームごとの ES の長さ
+            ## AAC のフレームは最大でも 8KB 程度なので、数フレーム分あれば足りる
+            MAX_SEARCH_ES_BYTES = 64 * 1024
+
+            def ParseADTSHeader(es_data: bytearray, position: int) -> tuple[int, int, int, int] | None:
+                """
+                指定位置のバイト列を ADTS ヘッダーとして解析する
+
+                Args:
+                    es_data (bytearray): 音声の ES
+                    position (int): ADTS ヘッダーとして解析する位置
+
+                Returns:
+                    tuple[int, int, int, int] | None: プロファイル・サンプルレートの番号・チャンネル構成・フレーム長のタプル
+                        (ADTS ヘッダーとして正しくない場合は None)
+                """
+                if position + 7 > len(es_data):
+                    return None
+                # 同期語 (12bit) と、ADTS では常に 0 になる layer (2bit) を確認する
+                if es_data[position] != 0xFF or (es_data[position + 1] & 0xF6) != 0xF0:
+                    return None
+                profile = es_data[position + 2] >> 6
+                sampling_frequency_index = (es_data[position + 2] >> 2) & 0x0F
+                channel_configuration = ((es_data[position + 2] & 0x01) << 2) | (es_data[position + 3] >> 6)
+                frame_length = (
+                    ((es_data[position + 3] & 0x03) << 11) |
+                    (es_data[position + 4] << 3) |
+                    (es_data[position + 5] >> 5)
+                )
+                # 13 以上のサンプルレートの番号は予約値で、フレーム長はヘッダー長 (7バイト) 未満にならない
+                if sampling_frequency_index >= 13 or frame_length < 7:
+                    return None
+                return (profile, sampling_frequency_index, channel_configuration, frame_length)
+
+            # 音声ストリームの PID ごとに、最初の PES 以降の ES のバイト列と、各バイトのサンプル内での位置を集める
+            ## 音声の PES は stream_id が 0xC0 ~ 0xDF なので、PMT を読まずに PES ヘッダーから音声ストリームを判別できる
+            ## 192 バイトのパケットでは、先頭の4バイトの TP_extra_header の後ろに 188 バイトの TS パケットが続く
+            sample = bytearray(sample_data)
+            sample_view = memoryview(sample)
+            audio_es_data: dict[int, bytearray] = {}
+            audio_es_positions: dict[int, list[int]] = {}
+            for file_packet_offset in range(0, len(sample) - packet_size + 1, packet_size):
+                packet_offset = file_packet_offset + packet_size - ts.PACKET_SIZE
+                packet = sample_view[packet_offset:packet_offset + ts.PACKET_SIZE]
+                if packet[0] != ts.SYNC_BYTE[0] or ts.has_payload(packet) is False:
+                    continue
+                pid = ts.pid(packet)
+                payload_offset = packet_offset + ts.PACKET_SIZE - len(ts.payload(packet))
+                es_offset = payload_offset
+
+                if ts.payload_unit_start_indicator(packet) is True:
+                    # PES ヘッダーを読み飛ばし、ES の始まる位置を求める
+                    pes_header = sample_view[payload_offset:payload_offset + 9]
+                    if len(pes_header) < 9 or pes_header[0:3] != b'\x00\x00\x01':
+                        continue
+                    if pid not in audio_es_data:
+                        if not (0xC0 <= pes_header[3] <= 0xDF):
+                            continue
+                        audio_es_data[pid] = bytearray()
+                        audio_es_positions[pid] = []
+                    es_offset = payload_offset + 9 + pes_header[8]
+                elif pid not in audio_es_data:
+                    # 最初の PES の先頭より前のデータは FFmpeg も読み捨てるので、ES は最初の PES の先頭から集める
+                    continue
+
+                if len(audio_es_data[pid]) >= MAX_SEARCH_ES_BYTES:
+                    continue
+                packet_end = packet_offset + ts.PACKET_SIZE
+                audio_es_data[pid] += sample_view[es_offset:packet_end]
+                audio_es_positions[pid].extend(range(es_offset, packet_end))
+
+            # 音声ストリームごとに、同じ構成の ADTS ヘッダーがフレーム長の間隔で連続する最初の位置を探す
+            for pid, es_data in audio_es_data.items():
+                first_frame_position: int | None = None
+                for position in range(len(es_data)):
+                    first_header = ParseADTSHeader(es_data, position)
+                    if first_header is None:
+                        continue
+                    # 2つ目以降のヘッダーも、プロファイル・サンプルレート・チャンネル構成が同じであることを確認する
+                    next_position = position
+                    continuous_headers = 0
+                    while continuous_headers < REQUIRED_CONTINUOUS_HEADERS:
+                        header = ParseADTSHeader(es_data, next_position)
+                        if header is None or header[0:3] != first_header[0:3]:
+                            break
+                        continuous_headers += 1
+                        next_position += header[3]
+                    if continuous_headers == REQUIRED_CONTINUOUS_HEADERS:
+                        first_frame_position = position
+                        break
+
+                # ADTS ではない音声 (LATM など) や、先頭のフレームを見つけられなかった音声はそのまま残す
+                if first_frame_position is None:
+                    continue
+
+                # 先頭の AAC フレームより前の音声データを 0x00 で埋める (0x00 は ADTS の同期語と一致しない)
+                for position in audio_es_positions[pid][:first_frame_position]:
+                    sample[position] = 0x00
+
+            return bytes(sample)
+
         # 全体解析: 録画ファイル全体のメディア情報を取得する
         args_full = [
             '-hide_banner',
@@ -960,15 +1152,18 @@ class MetadataAnalyzer:
         try:
             # MPEG-TS 形式の場合のみ実行
             if 'mpegts' in (full_probe.format.format_name or '').lower():
+                # ファイル上の TS パケットサイズ (188 または 192) を判定する
+                ## 192 バイトのパケットのサンプルも、FFprobe はパケットサイズを判定して解析できる
+                packet_size = self.__detectTSPacketSize()
                 # ファイルを開く
                 with open(self.recorded_file_path, 'rb') as f:
                     # 25%位置にシーク (TS パケットサイズに合わせて切り出す)
                     file_size = self.recorded_file_path.stat().st_size
-                    offset = ClosestMultiple(int(file_size * 0.25), ts.PACKET_SIZE)
+                    offset = ClosestMultiple(int(file_size * 0.25), packet_size)
                     f.seek(offset)
                     # 30秒程度のデータを読み込む (ビットレートを 18Mbps と仮定)
                     ## サンプルとして FFprobe に渡すデータが30秒より短いと正確に解析できないことがある
-                    sample_size = ClosestMultiple(18 * 1024 * 1024 * 30 // 8, ts.PACKET_SIZE)  # TS パケットサイズに合わせて切り出す
+                    sample_size = ClosestMultiple(18 * 1024 * 1024 * 30 // 8, packet_size)  # TS パケットサイズに合わせて切り出す
                     sample_data = f.read(sample_size)
                     # サンプルデータが全てゼロ埋めされているかチェック
                     if sample_data and all(byte == 0 for byte in sample_data):
@@ -980,11 +1175,15 @@ class MetadataAnalyzer:
                         # ゼロ埋め領域を除いた有効データ範囲から再度サンプルを取得
                         # 有効データ範囲の25%位置にシーク
                         _, end_ts_offset = duration_result
-                        offset = ClosestMultiple(int(end_ts_offset * 0.25), ts.PACKET_SIZE)
+                        offset = ClosestMultiple(int(end_ts_offset * 0.25), packet_size)
                         f.seek(offset)
                         # 30秒程度のデータを読み込む (ビットレートを 18Mbps と仮定)
                         sample_size = min(sample_size, end_ts_offset - offset)  # 有効データ範囲を超えないようにする
                         sample_data = f.read(sample_size)
+
+                    # サンプルの先頭に残る、ヘッダーが切り落とされた AAC フレームの残りを消す
+                    ## FFprobe が残りの中の偶然の 0xFFF を ADTS ヘッダーと取り違え、誤った音声の情報を返すのを防ぐ
+                    sample_data = ClearLeadingPartialAACFrames(sample_data, packet_size)
 
                     # 録画ファイルから切り出したサンプルを標準入力から FFprobe に渡して解析
                     args_sample = [
@@ -1053,7 +1252,7 @@ class MetadataAnalyzer:
 
 if __name__ == '__main__':
     # デバッグ用: 録画ファイルのパスを引数に取り、そのファイルのメタデータを解析する
-    # Usage: poetry run python -m app.metadata.MetadataAnalyzer /path/to/recorded_file.ts
+    # Usage: uv run python -m app.metadata.MetadataAnalyzer /path/to/recorded_file.ts
     def main(recorded_file_path: Path = typer.Argument(..., exists=True, file_okay=True, dir_okay=False, readable=True, resolve_path=True)):
         LoadConfig(bypass_validation=True)  # 一度実行しておかないと設定値を参照できない
         metadata_analyzer = MetadataAnalyzer(recorded_file_path)

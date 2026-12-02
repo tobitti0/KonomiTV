@@ -1,6 +1,6 @@
-import asyncio
 import unittest
 from datetime import date, datetime, timedelta
+from unittest.mock import patch
 
 from fastapi import HTTPException
 from tortoise import Tortoise
@@ -51,10 +51,9 @@ class SeriesMetadataTest(unittest.IsolatedAsyncioTestCase):
         )
         await self.channel.save()
 
-        # RecordedScanTask.__init__() は実際のサーバー設定を必要とするため、シリーズ解決に必要なロックだけを持つテスト用インスタンスを作る
-        self.scan_task = object.__new__(RecordedScanTask)
-        self.scan_task._series_metadata_lock = asyncio.Lock()
-        self.scan_task._series_reclassification_lock = asyncio.Lock()
+        # 常駐中のスキャンとロックを共有しないよう、各ケースで録画フォルダが空のインスタンスを初期化する
+        with patch.object(RecordedScanTask, '__new__', object.__new__), patch('app.metadata.RecordedScanTask.Config'):
+            self.scan_task = RecordedScanTask()
 
 
     async def asyncTearDown(self) -> None:
@@ -73,7 +72,7 @@ class SeriesMetadataTest(unittest.IsolatedAsyncioTestCase):
             tuple[int | None, int | None]: シリーズ ID と放送期間 ID。
         """
 
-        return await self.scan_task._RecordedScanTask__resolveSeriesMetadata(
+        return await self.scan_task.resolveSeriesMetadata(
             series_title = series_title,
             description = 'テスト番組の概要',
             genres = [{'major': 'アニメ・特撮', 'middle': '国内アニメ'}],
@@ -275,6 +274,7 @@ class SeriesMetadataTest(unittest.IsolatedAsyncioTestCase):
                 format = 'WebP',
                 width = 480,
                 height = 270,
+                revision = 1,
             ),
             tile = schemas.ThumbnailTileInfo(
                 format = 'WebP',

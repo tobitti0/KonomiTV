@@ -89,7 +89,7 @@ class RecordingPluginsTest(unittest.TestCase):
         app.include_router(router)
         edcb = AsyncMock()
         app.dependency_overrides[GetCtrlCmdUtil] = lambda: edcb
-        app.dependency_overrides[GetReserveData] = lambda: dict()
+        app.dependency_overrides[GetReserveData] = lambda: dict[str, object]()
         body = {
             'program_id': 'NID1-SID1-EID1',
             'record_settings': {'recording_folders': [{'recording_folder_path': '/recordings'}]},

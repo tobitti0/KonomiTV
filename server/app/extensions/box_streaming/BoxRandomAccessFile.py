@@ -7,7 +7,8 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-import httpx
+import anyio
+import httpx2 as httpx
 from pydantic import SecretStr, ValidationError
 
 from app.extensions.box_streaming.BoxClient import (
@@ -278,7 +279,7 @@ class BoxRemotePath:
         return f'box://{self.file_id}/{self.file_name}'
 
 
-def ResolveRecordedVideoSourcePath(
+async def ResolveRecordedVideoSourcePath(
     recorded_program_id: int,
     local_file_path: str,
     box_buffer_size: int = BoxRandomAccessFile.DEFAULT_BUFFER_SIZE,
@@ -298,15 +299,13 @@ def ResolveRecordedVideoSourcePath(
     from pathlib import Path
 
     local_path = Path(local_file_path)
-    if local_path.is_file() is True:
-        return local_path
     mapping = BoxRecordingCatalog.get(recorded_program_id)
-    if mapping is None:
+    if mapping is None or await anyio.Path(local_path).is_file():
         return local_path
     return BoxRemotePath(mapping.box_file_id, mapping.name, mapping.size, box_buffer_size)
 
 
-def IsBoxOnlyRecording(recorded_program_id: int, local_file_path: str) -> bool:
+async def IsBoxOnlyRecording(recorded_program_id: int, local_file_path: str) -> bool:
     """
     録画がローカルにはなく Box にだけ存在するかを返す。
 
@@ -318,4 +317,4 @@ def IsBoxOnlyRecording(recorded_program_id: int, local_file_path: str) -> bool:
         Box のみから利用可能な場合は True。
     """
 
-    return os.path.isfile(local_file_path) is False and BoxRecordingCatalog.has(recorded_program_id)
+    return BoxRecordingCatalog.has(recorded_program_id) and not await anyio.Path(local_file_path).is_file()

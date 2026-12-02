@@ -20,27 +20,37 @@ from Utils import (
     CreateDownloadInfiniteProgress,
     CreateDownloadProgress,
     CreateTable,
-    CustomPrompt,
+    EmitJSONProgress,
+    GetLogFileSizes,
     GetNetworkInterfaceInformation,
+    InstallerAnswers,
     IsDockerComposeV2,
     IsDockerInstalled,
     IsGitInstalled,
+    KillProcessesUnderDirectory,
+    RemoveDirectory,
     RemoveEmojiIfLegacyTerminal,
     RunKonomiTVServiceWaiter,
     RunSubprocess,
     RunSubprocessDirectLogOutput,
     SaveConfig,
     ShowPanel,
+    ShowStep,
     ShowSubProcessErrorLog,
 )
 
 
-def Updater(version: str) -> None:
+def Updater(version: str, answers: InstallerAnswers) -> bool:
     """
     KonomiTV のアップデーターの実装
+    Windows サービスの実行アカウントは変更せず、インストール時 (または前回の変更時) の設定のまま起動する
 
     Args:
         version (str): KonomiTV をアップデートするバージョン
+        answers (InstallerAnswers): 質問への回答
+
+    Returns:
+        bool: アップデートに成功したかどうか
     """
 
     ShowPanel([
@@ -76,14 +86,14 @@ def Updater(version: str) -> None:
     while True:
 
         # 入力プロンプト (バリデーションに失敗し続ける限り何度でも表示される)
-        update_path = Path(CustomPrompt.ask('アップデート対象の KonomiTV のフォルダのパス'))
+        update_path = Path(answers.ask('update_path', 'アップデート対象の KonomiTV のフォルダのパス'))
 
         # バリデーション
         if update_path.is_absolute() is False:
-            print(Padding('[red]アップデート対象の KonomiTV のフォルダは絶対パスで入力してください。', (0, 2, 0, 2)))
+            answers.showInvalidInput('アップデート対象の KonomiTV のフォルダは絶対パスで入力してください。')
             continue
         if update_path.exists() is False:
-            print(Padding('[red]アップデート対象の KonomiTV のフォルダが存在しません。', (0, 2, 0, 2)))
+            answers.showInvalidInput('アップデート対象の KonomiTV のフォルダが存在しません。')
             continue
 
         # 指定されたフォルダが KonomiTV のフォルダ/ファイル配置と異なる
@@ -101,7 +111,7 @@ def Updater(version: str) -> None:
             (update_path / 'server/static/').exists() and
             (update_path / 'server/thirdparty/').exists()
         ):
-            print(Padding('[red]指定されたフォルダは KonomiTV のフォルダ/ファイル配置と異なります。', (0, 2, 0, 2)))
+            answers.showInvalidInput('指定されたフォルダは KonomiTV のフォルダ/ファイル配置と異なります。')
             continue
 
         # すべてのバリデーションを通過したのでループを抜ける
@@ -119,7 +129,7 @@ def Updater(version: str) -> None:
                 'この KonomiTV は Docker を使ってインストールされていますが、現在 Docker が',
                 'インストールされていないため、アップデートすることができません。',
             ])
-            return  # 処理中断
+            return False  # 処理中断
 
         # プラットフォームタイプを Linux-Docker にセット
         platform_type = 'Linux-Docker'
@@ -143,8 +153,8 @@ def Updater(version: str) -> None:
     venv_python_executable_path: str | Path = ''
     if platform_type == 'Windows':
         python_executable_path = update_path / 'server/thirdparty/Python/python.exe'
-        # Windows サービス管理スクリプトは Poetry 経由ではなく、仮想環境の Python 実行ファイルを直接実行する
-        ## Poetry 経由だと Windows で shell 解釈の影響を受け、引数中の記号が崩れる可能性がある
+        # Windows サービス管理スクリプトはパッケージマネージャー経由ではなく、仮想環境の Python 実行ファイルを直接実行する
+        ## 以前 Poetry 経由で実行していた際、Windows で shell 解釈の影響を受けて引数中の記号が崩れる問題があったため
         venv_python_executable_path = update_path / 'server/.venv/Scripts/python.exe'
     elif platform_type == 'Linux':
         python_executable_path = update_path / 'server/thirdparty/Python/bin/python'
@@ -154,7 +164,7 @@ def Updater(version: str) -> None:
     if platform_type == 'Windows':
 
         # Windows サービスを終了
-        print(Padding('起動中の Windows サービスを終了しています…', (1, 2, 0, 2)))
+        ShowStep('起動中の Windows サービスを終了しています…')
         progress = CreateBasicInfiniteProgress()
         progress.add_task('', total=None)
         with progress:
@@ -171,7 +181,11 @@ def Updater(version: str) -> None:
                 error_message = '起動中の Windows サービスの終了中に予期しないエラーが発生しました。',
                 error_log = service_stop_result.stdout.strip(),
             )
-            return  # 処理中断
+            return False  # 処理中断
+
+        # サービスの停止要求はサーバー本体やエンコーダーの終了を待たずに完了するため、
+        # KonomiTV のフォルダ内のファイルを使うプロセスがすべて終了するまで待つ (残っていれば強制終了する)
+        KillProcessesUnderDirectory(update_path)
 
     # ***** Linux: 起動中の PM2 サービスの終了 *****
 
@@ -186,7 +200,7 @@ def Updater(version: str) -> None:
             error_log_name = 'PM2 のエラーログ',
         )
         if result is False:
-            return  # 処理中断
+            return False  # 処理中断
 
     # ***** Linux-Docker: 起動中の Docker コンテナの終了 *****
 
@@ -201,7 +215,7 @@ def Updater(version: str) -> None:
             error_log_name = 'PM2 のエラーログ',
         )
         if result is False:
-            return  # 処理中断
+            return False  # 処理中断
 
     # ***** ソースコードの更新 *****
 
@@ -221,7 +235,7 @@ def Updater(version: str) -> None:
                 'この KonomiTV は Git を使ってインストールされていますが、現在 Git が',
                 'インストールされていないため、アップデートすることができません。',
             ])
-            return  # 処理中断
+            return False  # 処理中断
 
         # リモートの変更内容とタグを取得
         result = RunSubprocess(
@@ -232,20 +246,27 @@ def Updater(version: str) -> None:
             error_log_name = 'Git のエラーログ',
         )
         if result is False:
-            return  # 処理中断
+            return False  # 処理中断
 
         # 新しいバージョンのコードをチェックアウト
         ## latest の場合は master ブランチを、それ以外は指定されたバージョンのタグをチェックアウト
-        revision = 'master' if version == 'latest' else f'v{version}'
+        ## git fetch はローカルの master ブランチを更新しないため、latest の場合は -B でローカルの master ブランチを
+        ## リモートの最新 (origin/master) に合わせて作り直してからチェックアウトする
+        ## 単に master をチェックアウトすると、初回インストール時点などの古いローカルの master ブランチのままになってしまう
+        checkout_args: list[str | Path]
+        if version == 'latest':
+            checkout_args = ['git', 'checkout', '--force', '-B', 'master', 'origin/master']
+        else:
+            checkout_args = ['git', 'checkout', '--force', f'v{version}']
         result = RunSubprocess(
             'KonomiTV のソースコードを更新しています…',
-            ['git', 'checkout', '--force', revision],
+            checkout_args,
             cwd = update_path,  # カレントディレクトリを KonomiTV のインストールフォルダに設定
             error_message = 'KonomiTV のソースコードの更新中に予期しないエラーが発生しました。',
             error_log_name = 'Git のエラーログ',
         )
         if result is False:
-            return  # 処理中断
+            return False  # 処理中断
 
     # Git を使ってインストールされていない場合: zip からソースコードを更新
     else:
@@ -254,13 +275,13 @@ def Updater(version: str) -> None:
         ## 事前に config.yaml・venv の仮想環境・ユーザーデータ・ログ以外のファイル/フォルダをすべて削除してから、
         ## ダウンロードした新しいソースコードで上書き更新する
         ## Git でインストールされている場合は、作業ツリーの更新を Git がよしなにやってくれるため不要
-        shutil.rmtree(update_path / '.github/', ignore_errors=True)
-        shutil.rmtree(update_path / '.vscode/', ignore_errors=True)
-        shutil.rmtree(update_path / 'client/', ignore_errors=True)
-        shutil.rmtree(update_path / 'installer/', ignore_errors=True)
-        shutil.rmtree(update_path / 'server/app/', ignore_errors=True)
-        shutil.rmtree(update_path / 'server/misc/', ignore_errors=True)
-        shutil.rmtree(update_path / 'server/static/', ignore_errors=True)
+        RemoveDirectory(update_path / '.github/')
+        RemoveDirectory(update_path / '.vscode/')
+        RemoveDirectory(update_path / 'client/')
+        RemoveDirectory(update_path / 'installer/')
+        RemoveDirectory(update_path / 'server/app/')
+        RemoveDirectory(update_path / 'server/misc/')
+        RemoveDirectory(update_path / 'server/static/')
         Path(update_path / 'server/KonomiTV.py').unlink(missing_ok=True)
         Path(update_path / 'server/KonomiTV-Service.py').unlink(missing_ok=True)
         Path(update_path / 'server/Pipfile').unlink(missing_ok=True)
@@ -268,6 +289,7 @@ def Updater(version: str) -> None:
         Path(update_path / 'server/poetry.lock').unlink(missing_ok=True)
         Path(update_path / 'server/poetry.toml').unlink(missing_ok=True)
         Path(update_path / 'server/pyproject.toml').unlink(missing_ok=True)
+        Path(update_path / 'server/uv.lock').unlink(missing_ok=True)
         Path(update_path / '.dockerignore').unlink(missing_ok=True)
         Path(update_path / '.editorconfig').unlink(missing_ok=True)
         Path(update_path / '.gitignore').unlink(missing_ok=True)
@@ -280,7 +302,7 @@ def Updater(version: str) -> None:
 
         # ソースコードを随時ダウンロードし、進捗を表示
         # ref: https://github.com/Textualize/rich/blob/master/examples/downloader.py
-        print(Padding('KonomiTV のソースコードを更新しています…', (1, 2, 0, 2)))
+        ShowStep('KonomiTV のソースコードを更新しています…')
         progress = CreateDownloadInfiniteProgress()
 
         # GitHub からソースコードをダウンロード
@@ -316,7 +338,7 @@ def Updater(version: str) -> None:
     # サーバーのリッスンポート
     server_port: int = 7000
 
-    print(Padding('サーバー設定ファイル (config.yaml) を更新しています…', (1, 2, 0, 2)))
+    ShowStep('サーバー設定ファイル (config.yaml) を更新しています…')
     progress = CreateBasicInfiniteProgress()
     progress.add_task('', total=None)
     with progress:
@@ -348,7 +370,7 @@ def Updater(version: str) -> None:
 
         # サードパーティーライブラリを随時ダウンロードし、進捗を表示
         # ref: https://github.com/Textualize/rich/blob/master/examples/downloader.py
-        print(Padding('サードパーティーライブラリをダウンロードしています…', (1, 2, 0, 2)))
+        ShowStep('サードパーティーライブラリをダウンロードしています…')
         progress = CreateDownloadProgress()
 
         # GitHub からサードパーティーライブラリをダウンロード
@@ -376,13 +398,13 @@ def Updater(version: str) -> None:
         thirdparty_compressed_file.close()  # 解凍する前に close() してすべて書き込ませておくのが重要
 
         # サードパーティーライブラリを解凍して展開
-        print(Padding('サードパーティーライブラリを更新しています… (数秒～数十秒かかります)', (1, 2, 0, 2)))
+        ShowStep('サードパーティーライブラリを更新しています… (数秒～数十秒かかります)')
         progress = CreateBasicInfiniteProgress()
         progress.add_task('', total=None)
         with progress:
 
             # 更新前に、前バージョンの古いサードパーティーライブラリを削除
-            shutil.rmtree(update_path / 'server/thirdparty/', ignore_errors=True)
+            RemoveDirectory(update_path / 'server/thirdparty/')
 
             # latest のみ、圧縮ファイルがさらに zip で包まれているので、それを解凍
             thirdparty_compressed_file_path = thirdparty_compressed_file.name
@@ -399,8 +421,9 @@ def Updater(version: str) -> None:
             elif platform_type == 'Linux':
                 # Linux: tar.xz 形式のアーカイブを解凍
                 ## 7-Zip だと (おそらく) ファイルパーミッションを保持したまま圧縮することができない？ため、あえて tar.xz を使っている
+                ## アーカイブ内のパスが展開先の外を指すエントリ (../ や絶対パス) を拒否するため、tar フィルタを指定する
                 with tarfile.open(thirdparty_compressed_file_path, mode='r:xz') as tar_xz:
-                    tar_xz.extractall(update_path / 'server/')
+                    tar_xz.extractall(update_path / 'server/', filter='tar')
             Path(thirdparty_compressed_file_path).unlink()
             # server/thirdparty/.gitkeep が消えてたらもう一度作成しておく
             if Path(update_path / 'server/thirdparty/.gitkeep').exists() is False:
@@ -409,33 +432,49 @@ def Updater(version: str) -> None:
         # ***** 依存パッケージの更新 *****
 
         # すでに仮想環境があると稀に更新がうまく行かないことがあるため、アップデート毎に作り直す
-        shutil.rmtree(update_path / 'server/.venv/', ignore_errors=True)
+        RemoveDirectory(update_path / 'server/.venv/')
 
-        # poetry env use を実行
-        result = RunSubprocessDirectLogOutput(
-            'Python の仮想環境を作成しています…',
-            [python_executable_path, '-m', 'poetry', 'env', 'use', python_executable_path],
-            cwd = update_path / 'server/',  # カレントディレクトリを KonomiTV サーバーのベースディレクトリに設定
-            environment = {'PYTHON_KEYRING_BACKEND': 'keyring.backends.null.Keyring'},  # Windows で SSH 接続時に発生するエラーを回避
-            error_message = 'Python の仮想環境の作成中に予期しないエラーが発生しました。',
-        )
-        if result is False:
-            return  # 処理中断
-
-        # poetry install を実行
-        # --no-root: プロジェクトのルートパッケージをインストールしない
+        # uv sync を実行
+        ## サードパーティーライブラリ内の Python を明示的に指定して、server/.venv/ に仮想環境を作成し、依存パッケージをインストールする
+        ## --frozen: uv.lock を更新せず、記録されているバージョンのままインストールする
+        ## --no-dev: 開発時にのみ利用する依存パッケージ (Ruff・Pyright など) をインストールしない
+        ## --link-mode copy: uv のキャッシュとインストール先が別のドライブにあるとハードリンクに失敗して警告が出るため、最初からコピーする
+        ## --python: Python の実行ファイルのパスを指定しているため、uv が別の Python を自動でダウンロードすることはない
         result = RunSubprocessDirectLogOutput(
             '依存パッケージを更新しています…',
-            [python_executable_path, '-m', 'poetry', 'install', '--only', 'main', '--no-root'],
+            [python_executable_path, '-m', 'uv', 'sync', '--frozen', '--no-dev', '--link-mode', 'copy', '--python', python_executable_path],
             cwd = update_path / 'server/',  # カレントディレクトリを KonomiTV サーバーのベースディレクトリに設定
-            environment = {'PYTHON_KEYRING_BACKEND': 'keyring.backends.null.Keyring'},  # Windows で SSH 接続時に発生するエラーを回避
             error_message = '依存パッケージの更新中に予期しないエラーが発生しました。',
         )
         if result is False:
-            return  # 処理中断
+            return False  # 処理中断
 
     # Linux-Docker: Docker イメージを再ビルド
     elif platform_type == 'Linux-Docker':
+
+        # AMD GPU 向けの /dev/kfd が存在する場合、ROCm の OpenCL を Docker コンテナ内で使えるように docker-compose.yaml へマウント設定を追加
+        ## VCEEncC が AMD AMF でエンコードする際の OpenCL フィルターは ROCm でしか動作せず、ROCm の動作には /dev/kfd が必要
+        ## 以前のバージョンのインストーラーが生成した docker-compose.yaml には /dev/kfd の記述自体がないため、/dev/dri/ のマウント設定の直後に追加する
+        ## /dev/dri/ のマウント設定をユーザーがコメントアウトしている場合は、ユーザーの設定を尊重して何もしない
+        if Path('/dev/kfd').exists() is True:
+            with open(update_path / 'docker-compose.yaml', encoding='utf-8') as file:
+                text = file.read()
+            dri_device_line = '      - \'/dev/dri/:/dev/dri/\''
+            kfd_device_line = '      - \'/dev/kfd:/dev/kfd\''
+            commented_kfd_device_line = '      # - \'/dev/kfd:/dev/kfd\''
+            new_text = text
+            # /dev/dri/ のマウント設定が有効な場合のみ処理する
+            if dri_device_line in text:
+                # 現在の docker-compose.example.yaml から生成した docker-compose.yaml で、/dev/kfd の記述がコメントアウトされている場合
+                if commented_kfd_device_line in text:
+                    new_text = text.replace(commented_kfd_device_line, kfd_device_line)
+                # 以前のバージョンから生成した docker-compose.yaml で、/dev/kfd の記述自体がない場合
+                elif kfd_device_line not in text:
+                    new_text = text.replace(dri_device_line, f'{dri_device_line}\n{kfd_device_line}')
+            # 内容が変わった場合のみ docker-compose.yaml を書き換える
+            if new_text != text:
+                with open(update_path / 'docker-compose.yaml', mode='w', encoding='utf-8') as file:
+                    file.write(new_text)
 
         # docker compose build --no-cache --pull で Docker イメージをビルド
         ## 万が一以前ビルドしたキャッシュが残っていたときに備え、キャッシュを使わずにビルドさせる
@@ -446,14 +485,17 @@ def Updater(version: str) -> None:
             error_message = 'Docker イメージの再ビルド中に予期しないエラーが発生しました。',
         )
         if result is False:
-            return  # 処理中断
+            return False  # 処理中断
+
+    # サービスの起動を待つ処理で今回の起動のログだけを読むため、サービスを起動する前のログファイルのサイズを取得しておく
+    initial_log_sizes = GetLogFileSizes(update_path)
 
     # ***** Windows: Windows サービスの起動 *****
 
     if platform_type == 'Windows':
 
         # Windows サービスを起動
-        print(Padding('Windows サービスを起動しています…', (1, 2, 0, 2)))
+        ShowStep('Windows サービスを起動しています…')
         progress = CreateBasicInfiniteProgress()
         progress.add_task('', total=None)
         with progress:
@@ -469,7 +511,7 @@ def Updater(version: str) -> None:
                 error_message = 'Windows サービスの起動中に予期しないエラーが発生しました。',
                 error_log = service_start_result.stdout.strip(),
             )
-            return  # 処理中断
+            return False  # 処理中断
 
     # ***** Linux: PM2 サービスの起動 *****
 
@@ -484,7 +526,7 @@ def Updater(version: str) -> None:
             error_log_name = 'PM2 のエラーログ',
         )
         if result is False:
-            return  # 処理中断
+            return False  # 処理中断
 
     # ***** Linux-Docker: Docker コンテナの起動 *****
 
@@ -499,12 +541,13 @@ def Updater(version: str) -> None:
             error_log_name = 'Docker Compose のエラーログ',
         )
         if result is False:
-            return  # 処理中断
+            return False  # 処理中断
 
     # ***** サービスの起動を待機 *****
 
     # KonomiTV サービスの起動を監視して起動完了を待機する処理はインストーラーと共通
-    RunKonomiTVServiceWaiter(platform_type, update_path)
+    if RunKonomiTVServiceWaiter(platform_type, update_path, initial_log_sizes) is False:
+        return False  # 処理中断
 
     # ***** アップデート完了 *****
 
@@ -528,3 +571,6 @@ def Updater(version: str) -> None:
         table_done.add_row(f'[bright_blue]{url: <{urls_max_length}}[/bright_blue] ({nic_infos[index][1]})')
 
     print(Padding(table_done, (1, 2, 0, 2)))
+    EmitJSONProgress('access_urls', urls=[f'https://my.local.konomi.tv:{server_port}/', *urls])
+
+    return True

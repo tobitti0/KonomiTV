@@ -118,16 +118,16 @@ cd ..
 git add client/dist
 ```
 
-サーバーは `server/` で、Python を必ず Poetry 経由で実行します。
+サーバーは `server/` で、Python を必ず uv 経由で実行します。
 
 ```bash
 cd server
-poetry check --lock
-poetry install --with dev --no-root
-poetry run ruff check --no-cache .
-poetry run pyright
-poetry run task lint
-PYTHONDONTWRITEBYTECODE=1 poetry run python -m unittest discover -s tests -v
+uv lock --check
+uv sync --locked
+uv run ruff check --no-cache .
+uv run pyright
+uv run task lint
+uv run task test
 cd ..
 ```
 
@@ -135,19 +135,17 @@ cd ..
 
 ```bash
 cd installer
-poetry check --lock
-poetry install --no-root
-poetry run ruff check --no-cache .
-poetry run pyright
-poetry run task lint
+uv lock --check
+uv sync --locked
+uv run ruff check --no-cache .
+uv run pyright
+uv run task lint
 cd ..
 ```
 
-`yarn lint` と `poetry run task lint` は自動修正を行うため、先に非書き換えの ESLint・Ruff・Pyright を通し、実行後の差分をレビューします。
+`yarn lint` と `uv run task lint` は自動修正を行うため、先に非書き換えの ESLint・Ruff・Pyright を通し、実行後の差分をレビューします。
 
-2026-08-27 時点の本流には、`installer/pyproject.toml` の Linux 用 PyInstaller 依存が未定義の `pypi` source を参照するため、`poetry check --lock` だけが失敗する既知の設定問題があります。依存インストール・Ruff・Pyright の結果と本流との差分を確認し、本流由来の問題と統合起因の問題を区別します。
-
-ローカルに指定バージョンの Node.js・Python・Poetry がない場合は、対応バージョンを固定した隔離 Docker 環境で同じ検証を行います。ホスト側の作業ツリーへ `.venv`、`node_modules`、キャッシュなどの意図しない差分を作らないようにします。
+ローカルに指定バージョンの Node.js・Python・uv がない場合は、対応バージョンを固定した隔離 Docker 環境で同じ検証を行います。ホスト側の作業ツリーへ `.venv`、`node_modules`、キャッシュなどの意図しない差分を作らないようにします。
 
 ### 5. 統合コミットを作り、先に統合ブランチを push する
 
@@ -302,7 +300,7 @@ SSH に書き換えられていて host key 検証に失敗した場合は、`St
 
 取得後は必ず fast-forward のみで更新し、実際の旧 SHA から migration・設定・Compose 定義の差分を確認します。
 
-旧 container を稼働させたまま `konomitv` image だけを build します。切替前に新 image の ID、NVEncC のバージョン、コードが要求するオプションを確認します。本流の `build_thirdparty.yaml` が指定する HWEncC バージョンと Dockerfile の固定値も、同期のたびに照合します。
+旧 container を稼働させたまま `konomitv` image だけを build します。切替前に新 image の ID、NVEncC のバージョン、コードが要求するオプションを確認します。同期のたびに、Dockerfile で取得する本流の thirdparty アーカイブと SHA-256、CM 解析ツールの FFmpeg SDK が、対象ビルドの `build_thirdparty.yaml` と一致することを確認します。
 
 ```bash
 docker compose -f "$compose_path" build konomitv
@@ -355,6 +353,14 @@ test "$(docker inspect --format '{{.Image}}' "$rollback_container_id")" = "$old_
 DB 自体を戻す必要がある場合だけ、KonomiTV container を停止して現行の DB・WAL・SHM を別名で退避してから、検証済みの `database.sqlite` を復元します。稼働中の DB ファイルを直接上書きしてはいけません。
 
 ## 運用記録
+
+### 2026-12-02
+
+- 本流を `5cbbd348` から `0a302598` へ更新。Python 3.13・uv に移行し、クライアントは Node.js 22 で再ビルド
+- 本流のマイグレーション 12〜15 に続く 16 でフォークの CM 解析スキーマを統合。新規 DB、本流 11・15、旧フォーク 12・13 からの移行と再実行を検証
+- ローカル録画の削除後に Box から登録通知が届く場合も、従来の番組 ID で一覧へ復帰するよう修正
+- Docker の thirdparty は本流の workflow run `42300249881` を使用。開発版 artifact の公開期限は 2027-02-04（UTC）。保存した同じ zip を使う場合は `KONOMITV_THIRDPARTY_URL` で取得先を指定できる
+- Linux/amd64 イメージをビルドし、同梱 FFmpeg 9.0.1 でテスト用 TS から CM チャプターを生成できることを確認
 
 ### 2026-09-26
 

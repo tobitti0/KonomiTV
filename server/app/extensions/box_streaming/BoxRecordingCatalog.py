@@ -9,7 +9,8 @@ from datetime import UTC, datetime
 from typing import Literal
 
 import anyio
-from tortoise import connections
+from tortoise import connections, transactions
+from tortoise.expressions import RawSQL
 
 from app import logging, schemas
 from app.extensions.box_streaming.BoxClient import (
@@ -50,6 +51,9 @@ class PendingBoxRecording:
 
 class BoxRecordingCatalog:
     """Box 録画ファイルの探索・自動紐付け・参照を担当する拡張カタログ。"""
+
+    # 走査と紐付けが同時に進んでも、UPDATE / DELETE を実行する時点で Box にある録画を保護する。
+    LINKED_PROGRAM_IDS = RawSQL('(SELECT recorded_program_id FROM box_recorded_files)')
 
     _mappings_by_program_id: dict[int, BoxRecordedFile] = {}
     _sync_lock = asyncio.Lock()
@@ -265,38 +269,43 @@ class BoxRecordingCatalog:
         """
 
         now = datetime.now(UTC).isoformat()
-        connection = connections.get('default')
-        # 同じ Box ファイルを別番組へ手動で付け替える場合に備え、先に旧紐付けを外す
-        await connection.execute_query(
-            'DELETE FROM box_recorded_files WHERE box_file_id = ? AND recorded_program_id != ?',
-            [metadata.id, recorded_program_id],
-        )
-        await connection.execute_query('''
-            INSERT INTO box_recorded_files (
-                recorded_program_id, box_file_id, name, size, sha1,
-                availability, match_method, last_synced_at
-            ) VALUES (?, ?, ?, ?, ?, 'Available', ?, ?)
-            ON CONFLICT(recorded_program_id) DO UPDATE SET
-                box_file_id = excluded.box_file_id,
-                name = excluded.name,
-                size = excluded.size,
-                sha1 = excluded.sha1,
-                availability = excluded.availability,
-                match_method = excluded.match_method,
-                last_synced_at = excluded.last_synced_at
-        ''', [
-            recorded_program_id,
-            metadata.id,
-            metadata.name,
-            metadata.size,
-            metadata.sha1,
-            match_method,
-            now,
-        ])
-        await connection.execute_query(
-            'DELETE FROM box_pending_recordings WHERE box_file_id = ?',
-            [metadata.id],
-        )
+        async with transactions.in_transaction() as connection:
+            # 同じ Box ファイルを別番組へ手動で付け替える場合に備え、先に旧紐付けを外す
+            await connection.execute_query(
+                'DELETE FROM box_recorded_files WHERE box_file_id = ? AND recorded_program_id != ?',
+                [metadata.id, recorded_program_id],
+            )
+            await connection.execute_query('''
+                INSERT INTO box_recorded_files (
+                    recorded_program_id, box_file_id, name, size, sha1,
+                    availability, match_method, last_synced_at
+                ) VALUES (?, ?, ?, ?, ?, 'Available', ?, ?)
+                ON CONFLICT(recorded_program_id) DO UPDATE SET
+                    box_file_id = excluded.box_file_id,
+                    name = excluded.name,
+                    size = excluded.size,
+                    sha1 = excluded.sha1,
+                    availability = excluded.availability,
+                    match_method = excluded.match_method,
+                    last_synced_at = excluded.last_synced_at
+            ''', [
+                recorded_program_id,
+                metadata.id,
+                metadata.name,
+                metadata.size,
+                metadata.sha1,
+                match_method,
+                now,
+            ])
+            await connection.execute_query(
+                'DELETE FROM box_pending_recordings WHERE box_file_id = ?',
+                [metadata.id],
+            )
+            # ローカル削除が先に検知されていても、Box から再生できる番組を一覧・検索に同じ ID で戻す。
+            await connection.execute_query("""
+                UPDATE recorded_videos SET status = 'Recorded', missing_since = NULL
+                WHERE recorded_program_id = ? AND status = 'Missing'
+            """, [recorded_program_id])
         await cls._reloadMappings()
         mapping = cls.get(recorded_program_id)
         assert mapping is not None

@@ -27,7 +27,7 @@ class CMAnalysisRun(TortoiseModel):
         table: str = 'cm_analysis_runs'
         indexes = (('recorded_video_id', 'created_at'),)
 
-    id = fields.IntField(pk=True)
+    id = fields.IntField(primary_key=True)
     # 解析対象の録画ファイル
     # 録画ファイルが削除された場合は、参照不能な解析履歴だけが残らないよう cascade で削除する
     recorded_video: fields.ForeignKeyRelation[RecordedVideo] = \
